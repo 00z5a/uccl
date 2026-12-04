@@ -915,6 +915,11 @@ __global__ void __launch_bounds__(
 #pragma unroll
       for (int i = 0, slot_idx; i < kNumRDMARanks; ++i)
         if ((slot_idx = __shfl_sync(WARP_MASK, rdma_tail_idx, i)) >= 0) {
+          // A token may reach at most `kNumTopkRDMARanks` RDMA ranks (more
+          // than that needs node-limited top-k routing). Check before the
+          // writes below, which would otherwise run past the arrays.
+          if constexpr (kNumTopkRDMARanks < kNumRDMARanks)
+            EP_DEVICE_ASSERT(num_topk_ranks < kNumTopkRDMARanks);
           slot_idx = slot_idx % num_max_rdma_chunked_recv_tokens;
           topk_ranks[num_topk_ranks] = i;
           auto recv_is_token_in_rank_uint64 =
@@ -2128,6 +2133,10 @@ __forceinline__ __device__ int combine_token(
 #pragma unroll
   for (int i = 0; i < kNumRanks; ++i)
     if (__shfl_sync(WARP_MASK, is_token_in_rank, i)) {
+      // Check before writing: with `kMaxNumRanks < kNumRanks` (16 RDMA
+      // ranks) a token may come from more ranks than the arrays hold.
+      if constexpr (kMaxNumRanks < kNumRanks)
+        EP_DEVICE_ASSERT(num_topk_ranks < kMaxNumRanks);
       slot_indices[num_topk_ranks] =
           __shfl_sync(WARP_MASK, head_idx, i) % num_max_recv_tokens;
       topk_ranks[num_topk_ranks++] = i;

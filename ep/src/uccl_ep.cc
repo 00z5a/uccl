@@ -1045,10 +1045,8 @@ class Buffer {
         reinterpret_cast<int*>(recv_gbl_rank_prefix_sum_ptr), rdma_buffer_ptr,
         config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
         config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank,
-        comm_stream,
-        config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
-        num_nvl_bytes, low_latency_mode, d_handles, num_d2h_channel_addrs,
-        atomic_buffer_ptr);
+        comm_stream, normal_mode_rdma_bytes(), num_nvl_bytes, low_latency_mode,
+        d_handles, num_d2h_channel_addrs, atomic_buffer_ptr);
 
     int num_recv_tokens = -1;
     int num_rdma_recv_tokens = -1;
@@ -1137,9 +1135,7 @@ class Buffer {
           reinterpret_cast<int const*>(recv_rdma_rank_prefix_sum_ptr), nullptr,
           rdma_buffer_ptr, config.num_max_rdma_chunked_recv_tokens,
           buffer_ptrs_gpu, config.num_max_nvl_chunked_recv_tokens,
-          barrier_signal_ptrs_gpu, rank, comm_stream,
-          config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4),
-                                           num_ranks),
+          barrier_signal_ptrs_gpu, rank, comm_stream, normal_mode_rdma_bytes(),
           num_nvl_bytes, true, low_latency_mode, d_handles,
           num_d2h_channel_addrs, atomic_buffer_ptr);
     } else {
@@ -1248,10 +1244,8 @@ class Buffer {
         reinterpret_cast<int*>(combined_nvl_head_ptr), rdma_buffer_ptr,
         config.num_max_rdma_chunked_recv_tokens, buffer_ptrs_gpu,
         config.num_max_nvl_chunked_recv_tokens, barrier_signal_ptrs_gpu, rank,
-        comm_stream,
-        config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
-        num_nvl_bytes, false, low_latency_mode, d_handles,
-        num_d2h_channel_addrs, atomic_buffer_ptr);
+        comm_stream, normal_mode_rdma_bytes(), num_nvl_bytes, false,
+        low_latency_mode, d_handles, num_d2h_channel_addrs, atomic_buffer_ptr);
 
     void* bias_ptrs[2] = {
         bias_0_ptr == 0 ? nullptr : reinterpret_cast<void*>(bias_0_ptr),
@@ -2083,6 +2077,20 @@ class Buffer {
 
   int64_t get_local_buffer_nbytes(bool use_rdma_buffer) const {
     return use_rdma_buffer ? num_rdma_bytes : num_nvl_bytes;
+  }
+
+  // RDMA bytes the normal-mode (internode) kernels may use. notify_dispatch
+  // and cached_notify check their channel layout against this, so it must be
+  // the allocated size, not a size hint.
+  int64_t normal_mode_rdma_bytes() const {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return num_rdma_bytes;
+#else
+    // A low-latency buffer may be larger than INT_MAX; the normal-mode
+    // kernels use int offsets, so only the part below INT_MAX counts.
+    return std::min<int64_t>(num_rdma_bytes,
+                             std::numeric_limits<int>::max() - 1);
+#endif
   }
 
   std::uintptr_t get_comm_stream() const {

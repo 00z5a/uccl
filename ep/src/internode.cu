@@ -69,6 +69,8 @@ int get_source_meta_bytes() { return sizeof(SourceMeta); }
 // 20480 keeps smem within H200's 227 KB opt-in limit:
 //   dispatch: 20480 * NUM_MAX_NVL_PEERS     = 160 KB
 //   combine : max(20480 * 8, 9248 * 16)     = 160 KB
+// GPUs with a smaller opt-in limit (e.g. sm120, ~99 KB) or a token larger than
+// the buffer fall back to plain warp copies; see `tma_fits`.
 static constexpr int kMaxSupportedHidden = 8192;
 static constexpr int kNumTMABytesPerWarp = 20480;
 static constexpr int kMaxBf16TokenBytes =
@@ -114,6 +116,28 @@ __host__ __device__ __forceinline__ std::pair<int, int> get_nvl_clean_meta(
       num_nvl_ranks * (2 * num_rdma_ranks + 2) * num_channels,
   };
 }
+
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+// Whether `kernel` can be launched with `smem_size` bytes of dynamic shared
+// memory. The internode kernels stage tokens through 160 KB of TMA buffers,
+// which does not fit the per-block opt-in limit of GPUs such as sm120 (RTX PRO
+// 6000, ~99 KB). Callers fall back to a non-TMA instantiation when it does not.
+template <typename Kernel>
+bool tma_fits(Kernel kernel, int smem_size) {
+  static int const max_smem_per_block_optin = []() {
+    int device = 0, smem = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(
+        &smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    return smem;
+  }();
+  cudaFuncAttributes attr;
+  CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+  // Leave room for the 1 KiB alignment of the dynamic TMA buffer.
+  return static_cast<int>(attr.sharedSizeBytes) + smem_size + 1024 <=
+         max_smem_per_block_optin;
+}
+#endif
 
 template <bool kLowLatencyMode>
 __forceinline__ __device__ int translate_dst_rdma_rank(int const dst_rdma_rank,
@@ -674,19 +698,22 @@ __global__ void __launch_bounds__(
 
 // TMA stuffs
 #if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+  // `kNumTMABytesPerWarp == 0` selects plain warp copies (see `tma_fits`)
+  constexpr bool kUseTMA = kNumTMABytesPerWarp > 0;
   extern __shared__ __align__(1024) uint8_t smem_tma_buffer[];
   auto tma_buffer = smem_tma_buffer + target_rank * kNumTMABytesPerWarp;
   auto tma_mbarrier =
       reinterpret_cast<uint64_t*>(tma_buffer + num_bytes_per_token);
   uint32_t tma_phase = 0;
-  if ((warp_role == WarpRole::kRDMAAndNVLForwarder or
+  if (kUseTMA and
+      (warp_role == WarpRole::kRDMAAndNVLForwarder or
        warp_role == WarpRole::kNVLReceivers) and
       lane_id == 0) {
+    EP_DEVICE_ASSERT(num_bytes_per_token + sizeof(uint64_t) <=
+                     kNumTMABytesPerWarp);
     mbarrier_init(tma_mbarrier, 1);
     fence_view_async_shared();
     fence_barrier_init();
-    EP_DEVICE_ASSERT(num_bytes_per_token + sizeof(uint64_t) <=
-                     kNumTMABytesPerWarp);
   }
   __syncwarp();
 #endif
@@ -1373,23 +1400,26 @@ __global__ void __launch_bounds__(
             nvl_channel_x.buffer() + dst_slot_idx * num_bytes_per_token;
 
         // Copy data
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        UNROLLED_WARP_COPY(5, lane_id, num_bytes_per_token / sizeof(int4),
-                           reinterpret_cast<int4*>(dst_shifted),
-                           reinterpret_cast<int4*>(shifted), ld_nc_global,
-                           st_na_global);
-#elif !defined(DISABLE_SM90_FEATURES)
-        if (lane_id == 0) {
-          tma_load_1d(tma_buffer, shifted, tma_mbarrier, num_bytes_per_token,
-                      false);
-          mbarrier_arrive_and_expect_tx(tma_mbarrier, num_bytes_per_token);
-        }
-        __syncwarp();
-        mbarrier_wait(tma_mbarrier, tma_phase);
-        if (lane_id == 0)
-          tma_store_1d(tma_buffer, dst_shifted, num_bytes_per_token);
-        __syncwarp();
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+        if constexpr (kUseTMA) {
+          if (lane_id == 0) {
+            tma_load_1d(tma_buffer, shifted, tma_mbarrier, num_bytes_per_token,
+                        false);
+            mbarrier_arrive_and_expect_tx(tma_mbarrier, num_bytes_per_token);
+          }
+          __syncwarp();
+          mbarrier_wait(tma_mbarrier, tma_phase);
+          if (lane_id == 0)
+            tma_store_1d(tma_buffer, dst_shifted, num_bytes_per_token);
+          __syncwarp();
+        } else
 #endif
+        {
+          UNROLLED_WARP_COPY(5, lane_id, num_bytes_per_token / sizeof(int4),
+                             reinterpret_cast<int4*>(dst_shifted),
+                             reinterpret_cast<int4*>(shifted), ld_nc_global,
+                             st_na_global);
+        }
 
         // Round-robin fairness: limit per-source to rdma_send tokens
         // Prevents cross-RDMA starvation where one Forwarder monopolizes
@@ -1572,34 +1602,36 @@ __global__ void __launch_bounds__(
         auto tma_load_bytes = hidden_bytes + (scale_aligned ? scale_bytes : 0);
 
         // Copy data
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-        UNROLLED_WARP_COPY(
-            5, lane_id, hidden_int4,
-            reinterpret_cast<int4*>(recv_x + recv_token_idx * hidden_int4),
-            reinterpret_cast<int4*>(shifted), ld_nc_global, st_na_global);
-        if (scale_aligned)
-          UNROLLED_WARP_COPY(1, lane_id, num_scales,
-                             recv_x_scales + recv_token_idx * num_scales,
-                             reinterpret_cast<float*>(shifted + hidden_bytes),
-                             ld_nc_global, st_na_global);
-
-#elif !defined(DISABLE_SM90_FEATURES)
-        if (lane_id == 0) {
-          tma_load_1d(tma_buffer, shifted, tma_mbarrier, tma_load_bytes);
-          mbarrier_arrive_and_expect_tx(tma_mbarrier, tma_load_bytes);
-        }
-        __syncwarp();
-        mbarrier_wait(tma_mbarrier, tma_phase);
-        if (lane_id == 0) {
-          tma_store_1d(tma_buffer, recv_x + recv_token_idx * hidden_int4,
-                       hidden_bytes, false);
-          if (scale_aligned)
-            tma_store_1d(tma_buffer + hidden_bytes,
-                         recv_x_scales + recv_token_idx * num_scales,
-                         scale_bytes, false);
-        }
-        __syncwarp();
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+        if constexpr (kUseTMA) {
+          if (lane_id == 0) {
+            tma_load_1d(tma_buffer, shifted, tma_mbarrier, tma_load_bytes);
+            mbarrier_arrive_and_expect_tx(tma_mbarrier, tma_load_bytes);
+          }
+          __syncwarp();
+          mbarrier_wait(tma_mbarrier, tma_phase);
+          if (lane_id == 0) {
+            tma_store_1d(tma_buffer, recv_x + recv_token_idx * hidden_int4,
+                         hidden_bytes, false);
+            if (scale_aligned)
+              tma_store_1d(tma_buffer + hidden_bytes,
+                           recv_x_scales + recv_token_idx * num_scales,
+                           scale_bytes, false);
+          }
+          __syncwarp();
+        } else
 #endif
+        {
+          UNROLLED_WARP_COPY(
+              5, lane_id, hidden_int4,
+              reinterpret_cast<int4*>(recv_x + recv_token_idx * hidden_int4),
+              reinterpret_cast<int4*>(shifted), ld_nc_global, st_na_global);
+          if (scale_aligned)
+            UNROLLED_WARP_COPY(1, lane_id, num_scales,
+                               recv_x_scales + recv_token_idx * num_scales,
+                               reinterpret_cast<float*>(shifted + hidden_bytes),
+                               ld_nc_global, st_na_global);
+        }
         shifted += hidden_bytes;
 
         // Copy scales
@@ -1687,7 +1719,6 @@ void dispatch(
     bool low_latency_mode, uint64_t const* d2h_channel_addrs,
     int num_d2h_channel_addrs, void* atomic_buffer_ptr) {
   constexpr int kNumDispatchRDMASenderWarps = 7;
-  constexpr int smem_size = kNumTMABytesPerWarp * NUM_MAX_NVL_PEERS;
 
   // Make sure never OOB
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -1699,39 +1730,56 @@ void dispatch(
 #endif
   static bool const aggressive_atomic_enabled = get_aggressive_atomic_enabled();
   // NOTE(zhenhuang12): always use low latency mode in uccl-ep
-#define DISPATCH_LAUNCH_CASE(num_rdma_ranks)                                   \
-  {                                                                            \
-    auto dispatch_func =                                                       \
-        aggressive_atomic_enabled                                              \
-            ? (is_cached_dispatch                                              \
-                   ? dispatch<true, num_rdma_ranks, true, kNumTMABytesPerWarp, \
-                              kNumDispatchRDMASenderWarps, true>               \
-                   : dispatch<true, num_rdma_ranks, false,                     \
-                              kNumTMABytesPerWarp,                             \
-                              kNumDispatchRDMASenderWarps, true>)              \
-            : (is_cached_dispatch                                              \
-                   ? dispatch<true, num_rdma_ranks, true, kNumTMABytesPerWarp, \
-                              kNumDispatchRDMASenderWarps, false>              \
-                   : dispatch<true, num_rdma_ranks, false,                     \
-                              kNumTMABytesPerWarp,                             \
-                              kNumDispatchRDMASenderWarps, false>);            \
-    SET_SHARED_MEMORY_FOR_TMA(dispatch_func);                                  \
-    LAUNCH_KERNEL(                                                             \
-        &cfg, dispatch_func, reinterpret_cast<int4*>(recv_x), recv_x_scales,   \
-        recv_topk_idx, recv_topk_weights,                                      \
-        reinterpret_cast<SourceMeta*>(recv_src_meta),                          \
-        reinterpret_cast<int4 const*>(x), x_scales, topk_idx, topk_weights,    \
-        send_rdma_head, send_nvl_head, recv_rdma_channel_prefix_matrix,        \
-        recv_gbl_channel_prefix_matrix, rdma_channel_prefix_matrix,            \
-        recv_rdma_rank_prefix_sum, gbl_channel_prefix_matrix,                  \
-        recv_gbl_rank_prefix_sum, is_token_in_rank, num_tokens,                \
-        num_worst_tokens, hidden_int4, num_scales, num_topk, num_experts,      \
-        scale_token_stride, scale_hidden_stride, rdma_buffer_ptr,              \
-        num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens,    \
-        buffer_ptrs, num_max_nvl_chunked_send_tokens,                          \
-        num_max_nvl_chunked_recv_tokens, rank, num_ranks, d2h_channel_addrs,   \
-        num_d2h_channel_addrs, atomic_buffer_ptr);                             \
-  }                                                                            \
+#define DISPATCH_FUNC(num_rdma_ranks, num_tma_bytes_per_warp)                 \
+  (aggressive_atomic_enabled                                                  \
+       ? (is_cached_dispatch                                                  \
+              ? dispatch<true, num_rdma_ranks, true, num_tma_bytes_per_warp,  \
+                         kNumDispatchRDMASenderWarps, true>                   \
+              : dispatch<true, num_rdma_ranks, false, num_tma_bytes_per_warp, \
+                         kNumDispatchRDMASenderWarps, true>)                  \
+       : (is_cached_dispatch                                                  \
+              ? dispatch<true, num_rdma_ranks, true, num_tma_bytes_per_warp,  \
+                         kNumDispatchRDMASenderWarps, false>                  \
+              : dispatch<true, num_rdma_ranks, false, num_tma_bytes_per_warp, \
+                         kNumDispatchRDMASenderWarps, false>))
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+  // Use plain warp copies when the TMA buffers do not fit the device's shared
+  // memory or a token does not fit its TMA buffer
+  int const num_bytes_per_token =
+      get_num_bytes_per_token(hidden_int4, num_scales, num_topk, num_topk);
+#define DISPATCH_SELECT_FUNC(num_rdma_ranks)                               \
+  auto dispatch_func = DISPATCH_FUNC(num_rdma_ranks, kNumTMABytesPerWarp); \
+  int smem_size = kNumTMABytesPerWarp * NUM_MAX_NVL_PEERS;                 \
+  if (num_bytes_per_token + static_cast<int>(sizeof(uint64_t)) >           \
+          kNumTMABytesPerWarp or                                           \
+      not tma_fits(dispatch_func, smem_size)) {                            \
+    dispatch_func = DISPATCH_FUNC(num_rdma_ranks, 0);                      \
+    smem_size = 0;                                                         \
+  }
+#else
+#define DISPATCH_SELECT_FUNC(num_rdma_ranks) \
+  auto dispatch_func = DISPATCH_FUNC(num_rdma_ranks, kNumTMABytesPerWarp);
+#endif
+#define DISPATCH_LAUNCH_CASE(num_rdma_ranks)                                 \
+  {                                                                          \
+    DISPATCH_SELECT_FUNC(num_rdma_ranks);                                    \
+    SET_SHARED_MEMORY_FOR_TMA(dispatch_func);                                \
+    LAUNCH_KERNEL(                                                           \
+        &cfg, dispatch_func, reinterpret_cast<int4*>(recv_x), recv_x_scales, \
+        recv_topk_idx, recv_topk_weights,                                    \
+        reinterpret_cast<SourceMeta*>(recv_src_meta),                        \
+        reinterpret_cast<int4 const*>(x), x_scales, topk_idx, topk_weights,  \
+        send_rdma_head, send_nvl_head, recv_rdma_channel_prefix_matrix,      \
+        recv_gbl_channel_prefix_matrix, rdma_channel_prefix_matrix,          \
+        recv_rdma_rank_prefix_sum, gbl_channel_prefix_matrix,                \
+        recv_gbl_rank_prefix_sum, is_token_in_rank, num_tokens,              \
+        num_worst_tokens, hidden_int4, num_scales, num_topk, num_experts,    \
+        scale_token_stride, scale_hidden_stride, rdma_buffer_ptr,            \
+        num_max_rdma_chunked_send_tokens, num_max_rdma_chunked_recv_tokens,  \
+        buffer_ptrs, num_max_nvl_chunked_send_tokens,                        \
+        num_max_nvl_chunked_recv_tokens, rank, num_ranks, d2h_channel_addrs, \
+        num_d2h_channel_addrs, atomic_buffer_ptr);                           \
+  }                                                                          \
   break
 
   EP_HOST_ASSERT((topk_idx == nullptr) == (topk_weights == nullptr));
@@ -1743,9 +1791,11 @@ void dispatch(
       stream);
   SWITCH_RDMA_RANKS(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
+#undef DISPATCH_SELECT_FUNC
+#undef DISPATCH_FUNC
 }
 
-template <bool kLowLatencyMode, int kNumTMABytesPerWarp>
+template <bool kLowLatencyMode>
 __global__ void cached_notify(
     int const rdma_clean_offset, int const rdma_num_int_clean,
     int const nvl_clean_offset, int const nvl_num_int_clean,
@@ -1754,7 +1804,7 @@ __global__ void cached_notify(
     int* combined_nvl_head, void* rdma_buffer_ptr, void** buffer_ptrs,
     int** barrier_signal_ptrs, int rank, int num_ranks, bool is_cached_dispatch,
     uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-    void* atomic_buffer_ptr) {
+    void* atomic_buffer_ptr, int num_tma_bytes_per_warp) {
   auto sm_id = static_cast<int>(blockIdx.x);
   auto thread_id = static_cast<int>(threadIdx.x);
   auto num_threads = static_cast<int>(blockDim.x);
@@ -1874,10 +1924,10 @@ __global__ void cached_notify(
       warp_id = channel_start + remain_warp_id;
 #endif
       if (warp_id < num_channels) {
-        constexpr int tma_batch_size = kNumTMABytesPerWarp - sizeof(uint64_t);
+        int const tma_batch_size =
+            num_tma_bytes_per_warp - static_cast<int>(sizeof(uint64_t));
         constexpr int num_bytes_per_token = sizeof(int) * NUM_MAX_NVL_PEERS;
-        constexpr int num_tokens_per_batch =
-            tma_batch_size / num_bytes_per_token;
+        int const num_tokens_per_batch = tma_batch_size / num_bytes_per_token;
 #ifdef UCCL_EP_NOTIFY_TMA
         EP_STATIC_ASSERT(num_bytes_per_token % 16 == 0,
                          "num_bytes_per_token should be divisible by 16");
@@ -1886,7 +1936,7 @@ __global__ void cached_notify(
 #ifdef UCCL_EP_NOTIFY_TMA
         // TMA stuffs
         extern __shared__ __align__(1024) uint8_t smem_tma_buffer[];
-        auto tma_buffer = smem_tma_buffer + warp_id * kNumTMABytesPerWarp;
+        auto tma_buffer = smem_tma_buffer + warp_id * num_tma_bytes_per_warp;
         auto tma_mbarrier =
             reinterpret_cast<uint64_t*>(tma_buffer + tma_batch_size);
         uint32_t tma_phase = 0;
@@ -2006,8 +2056,6 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
 #endif
   int const num_warps = num_threads / WARP_SIZE;
   auto const num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
-  int const kNumTMABytesPerWarp = 8192;
-  int const smem_size = kNumTMABytesPerWarp * num_warps;
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   EP_HOST_ASSERT(num_warps * WARP_SIZE <= MAX_NTHREADS);
@@ -2038,9 +2086,18 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
   EP_HOST_ASSERT(num_channels * 2 > 3);
 
   // Launch kernel
-  auto cached_notify_func = low_latency_mode
-                                ? cached_notify<true, kNumTMABytesPerWarp>
-                                : cached_notify<false, kNumTMABytesPerWarp>;
+  auto cached_notify_func =
+      low_latency_mode ? cached_notify<true> : cached_notify<false>;
+  // Each warp batches `combined_nvl_head` rows through its own TMA buffer;
+  // smaller buffers only mean smaller batches, so shrink them until they fit
+  // the device's shared memory (e.g. sm120, or many channels).
+  int num_tma_bytes_per_warp = 8192;
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+  while (num_tma_bytes_per_warp > 256 and
+         not tma_fits(cached_notify_func, num_tma_bytes_per_warp * num_warps))
+    num_tma_bytes_per_warp /= 2;
+#endif
+  int const smem_size = num_tma_bytes_per_warp * num_warps;
   SETUP_LAUNCH_CONFIG(num_channels * 2, num_threads, stream);
   SET_SHARED_MEMORY_FOR_TMA(cached_notify_func);
   LAUNCH_KERNEL(&cfg, cached_notify_func, rdma_clean_meta.first,
@@ -2049,7 +2106,8 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
                 num_channels, rdma_channel_prefix_matrix, rdma_rank_prefix_sum,
                 combined_nvl_head, rdma_buffer_ptr, buffer_ptrs,
                 barrier_signal_ptrs, rank, num_ranks, is_cached_dispatch,
-                d2h_channel_addrs, num_d2h_channel_addrs, atomic_buffer_ptr);
+                d2h_channel_addrs, num_d2h_channel_addrs, atomic_buffer_ptr,
+                num_tma_bytes_per_warp);
 }
 
 template <int kNumRanks, bool kMaybeWithBias, typename dtype_t,
@@ -2274,6 +2332,11 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
   auto const hidden_bytes = hidden_int4 * sizeof(int4);
   auto const num_bytes_per_token =
       get_num_bytes_per_token(hidden_int4, 0, 0, num_topk);
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+  // Zero-sized TMA buffers select plain warp copies (see `tma_fits`)
+  constexpr bool kUseTMA =
+      kNumTMABytesPerSenderWarp > 0 and kNumTMABytesPerForwarderWarp > 0;
+#endif
 
   // NOTES: we decouple a channel into 2 SMs
   auto const rdma_rank = rank / NUM_MAX_NVL_PEERS,
@@ -2349,12 +2412,12 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
     auto tma_mbarrier =
         reinterpret_cast<uint64_t*>(tma_buffer + num_bytes_per_token);
     uint32_t tma_phase = 0;
-    if (lane_id == 0) {
+    if (kUseTMA and lane_id == 0) {
+      EP_DEVICE_ASSERT(num_bytes_per_token + sizeof(uint64_t) <=
+                       kNumTMABytesPerSenderWarp);
       mbarrier_init(tma_mbarrier, 1);
       fence_view_async_shared();
       fence_barrier_init();
-      EP_DEVICE_ASSERT(num_bytes_per_token + sizeof(uint64_t) <=
-                       kNumTMABytesPerSenderWarp);
     }
     __syncwarp();
 #endif
@@ -2451,53 +2514,56 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
               nvl_channel_x.buffer() + dst_slot_idx * num_bytes_per_token;
           auto shifted_x = x + token_idx * hidden_int4;
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-          // Copy data
-          UNROLLED_WARP_COPY(5, lane_id, hidden_int4,
-                             reinterpret_cast<int4*>(shifted_x_buffers),
-                             shifted_x, ld_nc_global, st_na_global);
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+          if constexpr (kUseTMA) {
+            if (lane_id == 0) {
+              tma_store_wait();
+              tma_load_1d(tma_buffer, shifted_x, tma_mbarrier, hidden_bytes);
+              mbarrier_arrive_and_expect_tx(tma_mbarrier, hidden_bytes);
+            }
+            __syncwarp();
+            mbarrier_wait(tma_mbarrier, tma_phase);
 
-          // Copy source meta
-          if (lane_id == num_topk)
-            st_na_global(
-                reinterpret_cast<SourceMeta*>(shifted_x_buffers + hidden_bytes),
-                ld_nc_global(src_meta + token_idx));
+            // Load source meta
+            if (lane_id == num_topk)
+              *reinterpret_cast<SourceMeta*>(tma_buffer + hidden_bytes) =
+                  ld_nc_global(src_meta + token_idx);
 
-          // Copy `topk_weights`
-          if (lane_id < num_topk)
-            st_na_global(
-                reinterpret_cast<float*>(shifted_x_buffers + hidden_bytes +
-                                         sizeof(SourceMeta) +
-                                         lane_id * sizeof(float)),
-                ld_nc_global(topk_weights + token_idx * num_topk + lane_id));
-#elif !defined(DISABLE_SM90_FEATURES)
-          if (lane_id == 0) {
-            tma_store_wait();
-            tma_load_1d(tma_buffer, shifted_x, tma_mbarrier, hidden_bytes);
-            mbarrier_arrive_and_expect_tx(tma_mbarrier, hidden_bytes);
-          }
-          __syncwarp();
-          mbarrier_wait(tma_mbarrier, tma_phase);
+            // Load `topk_weights`
+            if (lane_id < num_topk)
+              *reinterpret_cast<float*>(tma_buffer + hidden_bytes +
+                                        sizeof(SourceMeta) +
+                                        lane_id * sizeof(float)) =
+                  ld_nc_global(topk_weights + token_idx * num_topk + lane_id);
 
-          // Load source meta
-          if (lane_id == num_topk)
-            *reinterpret_cast<SourceMeta*>(tma_buffer + hidden_bytes) =
-                ld_nc_global(src_meta + token_idx);
-
-          // Load `topk_weights`
-          if (lane_id < num_topk)
-            *reinterpret_cast<float*>(tma_buffer + hidden_bytes +
-                                      sizeof(SourceMeta) +
-                                      lane_id * sizeof(float)) =
-                ld_nc_global(topk_weights + token_idx * num_topk + lane_id);
-
-          // Issue TMA store
-          tma_store_fence();
-          __syncwarp();
-          if (lane_id == 0)
-            tma_store_1d(tma_buffer, shifted_x_buffers, num_bytes_per_token,
-                         false);
+            // Issue TMA store
+            tma_store_fence();
+            __syncwarp();
+            if (lane_id == 0)
+              tma_store_1d(tma_buffer, shifted_x_buffers, num_bytes_per_token,
+                           false);
+          } else
 #endif
+          {
+            // Copy data
+            UNROLLED_WARP_COPY(5, lane_id, hidden_int4,
+                               reinterpret_cast<int4*>(shifted_x_buffers),
+                               shifted_x, ld_nc_global, st_na_global);
+
+            // Copy source meta
+            if (lane_id == num_topk)
+              st_na_global(reinterpret_cast<SourceMeta*>(shifted_x_buffers +
+                                                         hidden_bytes),
+                           ld_nc_global(src_meta + token_idx));
+
+            // Copy `topk_weights`
+            if (lane_id < num_topk)
+              st_na_global(
+                  reinterpret_cast<float*>(shifted_x_buffers + hidden_bytes +
+                                           sizeof(SourceMeta) +
+                                           lane_id * sizeof(float)),
+                  ld_nc_global(topk_weights + token_idx * num_topk + lane_id));
+          }
         }
         lane_id == current_rdma_idx
             ? (token_start_idx = static_cast<int>(token_idx))
@@ -2615,8 +2681,8 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
       constexpr int kNumTMALoadBytes = sizeof(int4) * 32;
       constexpr int kNumTMABufferBytesPerStage =
           kNumTMALoadBytes * (NUM_MAX_NVL_PEERS + 1) + 16;
-      EP_STATIC_ASSERT(kNumTMABufferBytesPerStage * kNumStages <=
-                           kNumTMABytesPerForwarderWarp,
+      EP_STATIC_ASSERT(not kUseTMA or kNumTMABufferBytesPerStage * kNumStages <=
+                                          kNumTMABytesPerForwarderWarp,
                        "TMA buffer is not larger enough");
 
       extern __shared__ __align__(1024) uint8_t smem_buffer[];
@@ -2628,7 +2694,7 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
             kNumTMALoadBytes * (NUM_MAX_NVL_PEERS + 1));
       };
       uint32_t tma_phase[kNumStages] = {0};
-      if (lane_id < kNumStages) {
+      if (kUseTMA and lane_id < kNumStages) {
         mbarrier_init(tma_mbarrier(lane_id), 32);
         fence_view_async_shared();
         fence_barrier_init();
@@ -2765,28 +2831,30 @@ __global__ void __launch_bounds__((kNumForwarders + 1) * WARP_SIZE, 1)
                 topk_idx);
           };
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-          // combine_token not use tma
-          uint32_t dummy_tma_phases[2];
-          combine_token<NUM_MAX_NVL_PEERS, false, dtype_t, NUM_MAX_NVL_PEERS,
-                        false, 2>(
-              expected_head >= 0, expected_head, lane_id, hidden_int4, num_topk,
-              static_cast<int4*>(shifted),
-              reinterpret_cast<float*>(static_cast<int8_t*>(shifted) +
-                                       hidden_bytes + sizeof(SourceMeta)),
-              nullptr, nullptr, num_max_nvl_chunked_recv_tokens_per_rdma,
-              get_addr_fn, recv_tw_fn, nullptr, dummy_tma_phases);
-
-#elif !defined(DISABLE_SM90_FEATURES)
-          combine_token<NUM_MAX_NVL_PEERS, false, dtype_t, NUM_MAX_NVL_PEERS,
-                        true, kNumStages, kNumTMALoadBytes>(
-              expected_head >= 0, expected_head, lane_id, hidden_int4, num_topk,
-              static_cast<int4*>(shifted),
-              reinterpret_cast<float*>(static_cast<int8_t*>(shifted) +
-                                       hidden_bytes + sizeof(SourceMeta)),
-              nullptr, nullptr, num_max_nvl_chunked_recv_tokens_per_rdma,
-              get_addr_fn, recv_tw_fn, smem_ptr, tma_phase);
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+          if constexpr (kUseTMA) {
+            combine_token<NUM_MAX_NVL_PEERS, false, dtype_t, NUM_MAX_NVL_PEERS,
+                          true, kNumStages, kNumTMALoadBytes>(
+                expected_head >= 0, expected_head, lane_id, hidden_int4,
+                num_topk, static_cast<int4*>(shifted),
+                reinterpret_cast<float*>(static_cast<int8_t*>(shifted) +
+                                         hidden_bytes + sizeof(SourceMeta)),
+                nullptr, nullptr, num_max_nvl_chunked_recv_tokens_per_rdma,
+                get_addr_fn, recv_tw_fn, smem_ptr, tma_phase);
+          } else
 #endif
+          {
+            // combine_token not use tma
+            uint32_t dummy_tma_phases[2];
+            combine_token<NUM_MAX_NVL_PEERS, false, dtype_t, NUM_MAX_NVL_PEERS,
+                          false, 2>(
+                expected_head >= 0, expected_head, lane_id, hidden_int4,
+                num_topk, static_cast<int4*>(shifted),
+                reinterpret_cast<float*>(static_cast<int8_t*>(shifted) +
+                                         hidden_bytes + sizeof(SourceMeta)),
+                nullptr, nullptr, num_max_nvl_chunked_recv_tokens_per_rdma,
+                get_addr_fn, recv_tw_fn, nullptr, dummy_tma_phases);
+          }
 
           // Update head
           if (lane_id < NUM_MAX_NVL_PEERS)
@@ -3066,24 +3134,45 @@ void combine(cudaDataType_t type, void* combined_x,
   constexpr int kNumTMABytesPerSenderWarp = kNumTMABytesPerWarp;
   constexpr int kNumTMABytesPerForwarderWarp = 9248;
 
-#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
-  constexpr int smem_size =
-      std::max(kNumTMABytesPerSenderWarp * NUM_MAX_NVL_PEERS,
-               kNumTMABytesPerForwarderWarp * kNumCombineForwarderWarps);
-#endif
-
   static bool const aggressive_atomic_enabled = get_aggressive_atomic_enabled();
+
+#define COMBINE_FUNC(num_rdma_ranks, num_tma_bytes_per_sender_warp,            \
+                     num_tma_bytes_per_forwarder_warp)                         \
+  (aggressive_atomic_enabled                                                   \
+       ? combine<true, num_rdma_ranks, nv_bfloat16, kNumCombineForwarderWarps, \
+                 num_tma_bytes_per_sender_warp,                                \
+                 num_tma_bytes_per_forwarder_warp, true>                       \
+       : combine<true, num_rdma_ranks, nv_bfloat16, kNumCombineForwarderWarps, \
+                 num_tma_bytes_per_sender_warp,                                \
+                 num_tma_bytes_per_forwarder_warp, false>)
+#if defined(__NVCC__) && !defined(DISABLE_SM90_FEATURES)
+  // Use plain warp copies when the TMA buffers do not fit the device's shared
+  // memory or a token does not fit its TMA buffer
+  int const num_bytes_per_token =
+      get_num_bytes_per_token(hidden * static_cast<int>(sizeof(nv_bfloat16)) /
+                                  static_cast<int>(sizeof(int4)),
+                              0, 0, num_topk);
+#define COMBINE_SELECT_FUNC(num_rdma_ranks)                                   \
+  auto combine_func = COMBINE_FUNC(num_rdma_ranks, kNumTMABytesPerSenderWarp, \
+                                   kNumTMABytesPerForwarderWarp);             \
+  int smem_size =                                                             \
+      std::max(kNumTMABytesPerSenderWarp * NUM_MAX_NVL_PEERS,                 \
+               kNumTMABytesPerForwarderWarp * kNumCombineForwarderWarps);     \
+  if (num_bytes_per_token + static_cast<int>(sizeof(uint64_t)) >              \
+          kNumTMABytesPerSenderWarp or                                        \
+      not tma_fits(combine_func, smem_size)) {                                \
+    combine_func = COMBINE_FUNC(num_rdma_ranks, 0, 0);                        \
+    smem_size = 0;                                                            \
+  }
+#else
+#define COMBINE_SELECT_FUNC(num_rdma_ranks)                                   \
+  auto combine_func = COMBINE_FUNC(num_rdma_ranks, kNumTMABytesPerSenderWarp, \
+                                   kNumTMABytesPerForwarderWarp);
+#endif
 
 #define COMBINE_LAUNCH_CASE(num_rdma_ranks)                                 \
   {                                                                         \
-    auto combine_func =                                                     \
-        aggressive_atomic_enabled                                           \
-            ? combine<true, num_rdma_ranks, nv_bfloat16,                    \
-                      kNumCombineForwarderWarps, kNumTMABytesPerSenderWarp, \
-                      kNumTMABytesPerForwarderWarp, true>                   \
-            : combine<true, num_rdma_ranks, nv_bfloat16,                    \
-                      kNumCombineForwarderWarps, kNumTMABytesPerSenderWarp, \
-                      kNumTMABytesPerForwarderWarp, false>;                 \
+    COMBINE_SELECT_FUNC(num_rdma_ranks);                                    \
     SET_SHARED_MEMORY_FOR_TMA(combine_func);                                \
     LAUNCH_KERNEL(                                                          \
         &cfg, combine_func, reinterpret_cast<int4*>(combined_x),            \
@@ -3128,6 +3217,8 @@ void combine(cudaDataType_t type, void* combined_x,
 #endif
   SWITCH_RDMA_RANKS(COMBINE_LAUNCH_CASE);
 #undef COMBINE_LAUNCH_CASE
+#undef COMBINE_SELECT_FUNC
+#undef COMBINE_FUNC
 }
 }  // namespace internode
 

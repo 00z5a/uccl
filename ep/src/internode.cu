@@ -474,6 +474,25 @@ __global__ void notify_dispatch(
   }
 }
 
+// `get_rdma_clean_meta` and `get_nvl_clean_meta` compute in `int`. Bound the
+// token slots in 64 bits before calling them: a layout past INT_MAX wraps
+// around and can pass the checks against the buffer sizes.
+static void check_internode_token_slots(int bytes_per_token, int num_rdma_ranks,
+                                        int num_channels,
+                                        int num_max_rdma_chunked_recv_tokens,
+                                        int num_max_nvl_chunked_recv_tokens,
+                                        int64_t num_rdma_bytes,
+                                        int64_t num_nvl_bytes) {
+  EP_HOST_ASSERT(static_cast<int64_t>(bytes_per_token) *
+                     num_max_rdma_chunked_recv_tokens * num_rdma_ranks * 2 *
+                     num_channels <=
+                 num_rdma_bytes);
+  EP_HOST_ASSERT(static_cast<int64_t>(bytes_per_token) *
+                     num_max_nvl_chunked_recv_tokens * NUM_MAX_NVL_PEERS *
+                     num_channels <=
+                 num_nvl_bytes);
+}
+
 void notify_dispatch(
     int const* num_tokens_per_rank, int* moe_recv_counter_mapped, int num_ranks,
     int const* num_tokens_per_rdma_rank, int* moe_recv_rdma_counter_mapped,
@@ -514,6 +533,11 @@ void notify_dispatch(
   constexpr int kNumThreads = 512;
 #endif
   auto const num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
+
+  check_internode_token_slots(
+      get_num_bytes_per_token(hidden_int4, num_scales, num_topk, num_topk),
+      num_rdma_ranks, num_channels, num_max_rdma_chunked_recv_tokens,
+      num_max_nvl_chunked_recv_tokens, num_rdma_bytes, num_nvl_bytes);
 
   // Get clean meta
   auto rdma_clean_meta = get_rdma_clean_meta(
@@ -2065,6 +2089,12 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   EP_HOST_ASSERT(num_warps * WARP_SIZE <= MAX_NTHREADS);
 #endif
+
+  check_internode_token_slots(
+      get_num_bytes_per_token(hidden_int4, num_scales, num_topk_idx,
+                              num_topk_weights),
+      num_rdma_ranks, num_channels, num_max_rdma_chunked_recv_tokens,
+      num_max_nvl_chunked_recv_tokens, num_rdma_bytes, num_nvl_bytes);
 
   // Get clean meta
   auto rdma_clean_meta = get_rdma_clean_meta(

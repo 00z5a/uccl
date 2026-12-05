@@ -1811,6 +1811,8 @@ class Buffer:
             x: `[num_tokens, hidden]` with `torch.bfloat16`, the tokens to send for reducing to its original ranks.
             handle: a must-set communication handle, you can obtain this from the dispatch function.
             topk_weights: `[num_tokens, num_topk]` with `torch.float`, the tokens' top-k weights for reducing to its original ranks.
+            bias: optional tensor, or tuple of two tensors, with the dtype of `x` and one row of `hidden` values per
+                combined token; added to the output.
             config: the performance tuning config.
             previous_event: the event to wait before actually executing the kernel.
             async_finish: the current stream will not wait for the communication kernels to be finished if set.
@@ -1852,6 +1854,8 @@ class Buffer:
             send_head,
         ) = handle
         bias_0, bias_1 = Buffer._unpack_bias(bias)
+        _require_dtype("bias", bias_0, x.dtype)
+        _require_dtype("bias", bias_1, x.dtype)
 
         # Launch the kernel
         num_recv_tokens = send_head.size(0)
@@ -2343,6 +2347,8 @@ class Buffer:
             send_nvl_head,
         ) = handle
         bias_0, bias_1 = Buffer._unpack_bias(bias)
+        _require_dtype("bias", bias_0, x.dtype)
+        _require_dtype("bias", bias_1, x.dtype)
 
         num_combined_tokens = int(is_combined_token_in_rank.size(0))
         num_topk = 0 if topk_weights is None else int(topk_weights.size(1))

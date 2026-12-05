@@ -1,4 +1,5 @@
 import os
+import warnings
 from contextlib import nullcontext
 import torch
 import torch.distributed as dist
@@ -115,7 +116,8 @@ class Buffer:
                 this is somehow incompatible with the hook-based overlapping.
                 Warning: PCIe connections may lead to errors due to memory ordering issues,
                 please make sure all connections are via NVLink.
-            allow_mnnvl: whether to allow MNNVL
+                Not implemented yet: `False` only issues a warning.
+            allow_mnnvl: whether to allow MNNVL. Not implemented yet: `True` only issues a warning.
             explicitly_destroy: If this flag is set to True, you need to explicitly call `destroy()` to release resources;
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
@@ -126,6 +128,20 @@ class Buffer:
         if enable_shrink:
             raise NotImplementedError(
                 "UCCL EP does not currently support enable_shrink=True"
+            )
+        # Both options are accepted but never read; say so instead of letting a
+        # caller believe the traffic pattern changed.
+        if not allow_nvlink_for_low_latency_mode:
+            warnings.warn(
+                "allow_nvlink_for_low_latency_mode=False has no effect: low-latency "
+                "mode still opens CUDA IPC to every node-local peer",
+                stacklevel=2,
+            )
+        if allow_mnnvl:
+            warnings.warn(
+                "allow_mnnvl=True has no effect: multi-node NVLink is not "
+                "implemented, ranks on other hosts are reached over RDMA",
+                stacklevel=2,
             )
         # Every rank must agree on the settings that decide where peers write.
         # Check once, before any buffer is allocated or any proxy is started.

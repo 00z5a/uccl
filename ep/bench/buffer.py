@@ -60,6 +60,14 @@ def _record_stream_safe(tensors, stream):
                     inner.record_stream(stream)
 
 
+def _require_dtype(name: str, tensor: Optional[torch.Tensor], *dtypes) -> None:
+    """Reject a wrong dtype here: the runtime only gets raw pointers, so the
+    kernels would silently reinterpret, or run past, the memory."""
+    if tensor is not None and tensor.dtype not in dtypes:
+        expected = " or ".join(str(dtype) for dtype in dtypes)
+        raise ValueError(f"{name} must be {expected}, got {tensor.dtype}")
+
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -466,6 +474,16 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
+        _require_dtype("x", x, torch.bfloat16)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
+        _require_dtype(
+            "cumulative_local_expert_recv_stats",
+            cumulative_local_expert_recv_stats,
+            torch.int32,
+        )
+        _require_dtype(
+            "dispatch_wait_recv_cost_stats", dispatch_wait_recv_cost_stats, torch.int64
+        )
         if use_mxfp8 and (
             not use_fp8
             or use_ue8m0
@@ -708,6 +726,13 @@ class Buffer:
                 "with DeepEP and SGLang SBO callers; enabling the overlap kernel path requires "
                 "changes to internode_ll::combine() that will land in a follow-up PR."
             )
+        _require_dtype("x", x, torch.bfloat16)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
+        _require_dtype("topk_weights", topk_weights, torch.float32)
+        _require_dtype("out", out, torch.bfloat16)
+        _require_dtype(
+            "combine_wait_recv_cost_stats", combine_wait_recv_cost_stats, torch.int64
+        )
         fp4_mode = {None: 0, "nvfp4": 1, "mxfp4": 2}[use_fp4]
         assert fp4_mode == 0 or not (
             use_logfmt or zero_copy
@@ -815,6 +840,8 @@ class Buffer:
         Returns the same tuple as `low_latency_dispatch`; the handle must be passed to
         `low_latency_combine_dedup`.
         """
+        _require_dtype("x", x, torch.bfloat16)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
         for proxy in self.proxies:
             proxy.notify_proxy_thread_adaptive_sleeper()
         num_ranks = self.group.size()
@@ -936,6 +963,9 @@ class Buffer:
         With `compress`, rows sent over RDMA use an exact per-row window code (3-bit exponent codes
         plus escapes); the result is bit-identical to the uncompressed combine.
         """
+        _require_dtype("x", x, torch.bfloat16)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
+        _require_dtype("out", out, torch.bfloat16)
         for proxy in self.proxies:
             proxy.notify_proxy_thread_adaptive_sleeper()
         (
@@ -1480,6 +1510,8 @@ class Buffer:
 
         # Launch the kernel with cached or non-cached mode
         x, x_scales = x if isinstance(x, tuple) else (x, None)
+        # The kernels copy scales as 4-byte words whatever the dtype says.
+        _require_dtype("x_scales", x_scales, torch.float32, torch.int32)
         if handle is not None:
             assert topk_idx is None and topk_weights is None
             (
@@ -1915,6 +1947,7 @@ class Buffer:
         assert config is not None
 
         x, x_scales = x if isinstance(x, tuple) else (x, None)
+        _require_dtype("x_scales", x_scales, torch.float32, torch.int32)
         num_scales, scale_token_stride, scale_hidden_stride = (
             self._get_x_scales_metadata(x_scales)
         )

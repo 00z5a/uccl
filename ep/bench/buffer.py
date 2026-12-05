@@ -1364,6 +1364,7 @@ class Buffer:
             is_token_in_rank: `[num_tokens, num_ranks]` with `torch.bool`, whether a token be sent to a rank.
             event: the event after executing the kernel (valid only if `async_finish` is set).
         """
+        _require_dtype("topk_idx", topk_idx, torch.int64)
         if allocate_on_comm_stream:
             assert previous_event is not None and async_finish
 
@@ -1528,6 +1529,8 @@ class Buffer:
         x, x_scales = x if isinstance(x, tuple) else (x, None)
         # The kernels copy scales as 4-byte words whatever the dtype says.
         _require_dtype("x_scales", x_scales, torch.float32, torch.int32)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
+        _require_dtype("topk_weights", topk_weights, torch.float32)
         if handle is not None:
             assert topk_idx is None and topk_weights is None
             (
@@ -1837,6 +1840,7 @@ class Buffer:
                 allocate_on_comm_stream,
             )
 
+        _require_dtype("topk_weights", topk_weights, torch.float32)
         # NOTES: the second `_` is for the sending side, so we should use the third one
         (
             rank_prefix_matrix,
@@ -1964,6 +1968,8 @@ class Buffer:
 
         x, x_scales = x if isinstance(x, tuple) else (x, None)
         _require_dtype("x_scales", x_scales, torch.float32, torch.int32)
+        _require_dtype("topk_idx", topk_idx, torch.int64)
+        _require_dtype("topk_weights", topk_weights, torch.float32)
         num_scales, scale_token_stride, scale_hidden_stride = (
             self._get_x_scales_metadata(x_scales)
         )
@@ -2318,6 +2324,8 @@ class Buffer:
         Normally, you should not directly call this function.
         """
         assert config is not None
+
+        _require_dtype("topk_weights", topk_weights, torch.float32)
 
         # Unpack handle and bias
         (

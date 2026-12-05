@@ -40,6 +40,9 @@ class _EventOverlap:
 
 def _load_deep_ep_wrapper(monkeypatch, current_device):
     torch = _StubTorch("torch")
+    # Buffer compares tensor.dtype against these.
+    torch.bfloat16, torch.float32 = "bf16", "float32"
+    torch.int32, torch.int64 = "int32", "int64"
     torch.cuda = ModuleType("torch.cuda")
     torch.cuda.current_device = current_device
     torch.cuda.current_stream = lambda device=None: type(
@@ -245,7 +248,9 @@ def test_dispatch_marshals_scale_metadata(
     buffer = _new_buffer(deep_ep, runtime)
     x = _FakeTensor((3, 128))
     scales = (
-        None if scale_shape is None else _FakeTensor(scale_shape, strides=scale_strides)
+        None
+        if scale_shape is None
+        else _FakeTensor(scale_shape, dtype="float32", strides=scale_strides)
     )
 
     dispatch_kwargs = {"config": _FakeConfig()}
@@ -354,7 +359,6 @@ _LL_X_SHAPE = (2, 6, _LL_HIDDEN)
 def _ll_setup(monkeypatch, handle_device, current_device=0):
     deep_ep, _ = _load_deep_ep_wrapper(monkeypatch, lambda: current_device)
     torch = sys.modules["torch"]
-    torch.bfloat16 = "bf16"
 
     def empty(shape, *, dtype=None, device="cuda"):
         # Like torch: "cuda" means the current device.
@@ -399,22 +403,22 @@ def test_ll_combine_staging_follows_handle_device(isolated_deep_ep_import):
 
 
 @pytest.mark.parametrize(
-    "x_kwargs",
+    ("x_kwargs", "match"),
     [
-        {"shape": (2, 5, _LL_HIDDEN)},
-        {"dtype": "fp16"},
-        {"device": "cuda:1"},
+        ({"shape": (2, 5, _LL_HIDDEN)}, "zero_copy=True"),
+        ({"dtype": "fp16"}, "x must be"),
+        ({"device": "cuda:1"}, "zero_copy=True"),
     ],
     ids=["shape", "dtype", "device"],
 )
-def test_ll_combine_zero_copy_mismatch_raises(isolated_deep_ep_import, x_kwargs):
+def test_ll_combine_zero_copy_mismatch_raises(isolated_deep_ep_import, x_kwargs, match):
     deep_ep, buffer, runtime, handle = _ll_setup(
         isolated_deep_ep_import, handle_device="cuda:0"
     )
     deep_ep.Buffer.get_next_low_latency_combine_buffer(buffer, handle)
     x = _LLTensor(x_kwargs.pop("shape", _LL_X_SHAPE), **x_kwargs)
 
-    with pytest.raises(ValueError, match="zero_copy=True"):
+    with pytest.raises(ValueError, match=match):
         _ll_combine(deep_ep, buffer, x, handle, zero_copy=True)
     assert runtime.combine_args is None
 

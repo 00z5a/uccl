@@ -179,8 +179,10 @@ class RDMAEndpoint {
   std::shared_ptr<RegMemBlock> write_meta_ring_;
   mutable std::shared_mutex accepted_meta_mutex_;
   std::unordered_map<uint64_t, AcceptedMeta> accepted_meta_;
-  std::atomic<int32_t> next_send_peer_id_;
-  std::atomic<int32_t> next_recv_peer_id_;
+  // Outgoing and accepted connections share one id space: send_channel_groups_
+  // and peer_oob_conn_keys_ are looked up by peer id, so an accepted id must
+  // never name an outgoing connection.
+  std::atomic<int32_t> next_peer_id_;
 
   std::atomic<bool> stop_accept_{false};
 };

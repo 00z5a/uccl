@@ -80,23 +80,26 @@ bool NetworkStaging::rdma_blocking(uint64_t conn_id, uint64_t mr_id, void* buf,
   FifoItem slot = item;
   slot.size = size;
   bool done = false;
+  int rc;
   if (is_write) {
     SendConnection* send_group =
         uccl_resolve_send_group(endpoint_.ep_, conn->uccl_conn_id_.peer_id);
-    while ((send_group != nullptr
-                ? uccl_write_async_on_group(send_group, conn, mhandle, buf,
-                                            size, slot, &ureq)
-                : uccl_write_async(endpoint_.ep_, conn, mhandle, buf, size,
-                                   slot, &ureq)) == -1)
+    while ((rc = send_group != nullptr
+                     ? uccl_write_async_on_group(send_group, conn, mhandle, buf,
+                                                 size, slot, &ureq)
+                     : uccl_write_async(endpoint_.ep_, conn, mhandle, buf, size,
+                                        slot, &ureq)) == -1)
       ;
+    if (rc == SendConnection::kPostError) return false;
     while (!done) {
       if (inside_python) check_python_signals();
       if (uccl_poll_ureq_once(endpoint_.ep_, &ureq)) done = true;
     }
   } else {
-    while (uccl_read_async(endpoint_.ep_, conn, mhandle, buf, size, slot,
-                           &ureq) == -1)
+    while ((rc = uccl_read_async(endpoint_.ep_, conn, mhandle, buf, size, slot,
+                                 &ureq)) == -1)
       ;
+    if (rc == SendConnection::kPostError) return false;
     while (!done) {
       if (inside_python) check_python_signals();
       uccl_drive_recv(endpoint_.ep_);

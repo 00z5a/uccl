@@ -6,7 +6,7 @@
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 RDMAEndpoint::RDMAEndpoint(int gpu_index, uint64_t port,
                            std::vector<size_t> const& device_ids)
-    : gpu_index_(gpu_index), next_send_peer_id_(0), next_recv_peer_id_(0) {
+    : gpu_index_(gpu_index), next_peer_id_(0) {
   if (gpu_index != INVALID_GPU) {
     initialize_rdma_ctx_for_gpu(gpu_index, device_ids);
   }
@@ -351,7 +351,7 @@ std::string RDMAEndpoint::get_oob_conn_key(uint64_t peer_id) {
 ConnID RDMAEndpoint::uccl_connect(int remote_gpuidx, std::string remote_ip,
                                   uint16_t remote_port) {
   int32_t current_send_peer_id =
-      next_send_peer_id_.fetch_add(1, std::memory_order_relaxed);
+      next_peer_id_.fetch_add(1, std::memory_order_relaxed);
 
   assert(gpu_index_ != INVALID_GPU);
 
@@ -626,7 +626,7 @@ void RDMAEndpoint::process_meta(std::string const& input, std::string& output,
 
   if (meta.flag == ChannelType::Control) {
     uint64_t actual_peer_id =
-        next_recv_peer_id_.fetch_add(1, std::memory_order_relaxed);
+        next_peer_id_.fetch_add(1, std::memory_order_relaxed);
 
     auto ctrl_mem =
         allocator_->allocate(kWriteMetaRingBytes, MemoryType::HOST, ctx_ptr);
@@ -807,8 +807,12 @@ int64_t RDMAEndpoint::write_or_read(std::shared_ptr<RDMASendRequest> req) {
   uint64_t peer_id = req->to_peer_id;
   auto it = send_channel_groups_.find(peer_id);
   if (it == send_channel_groups_.end()) {
-    throw std::runtime_error("Send channel group not found for peer_id: " +
-                             std::to_string(peer_id));
+    // Accepted connections are receive-only. Throwing here would terminate
+    // the process when the caller is a proxy thread.
+    UCCL_LOG(ERROR) << "no send channel for peer_id " << peer_id
+                    << ": it is an accepted (receive-only) connection, or its "
+                       "connect() did not complete";
+    return SendConnection::kPostError;
   }
 
   auto send_group = it->second;

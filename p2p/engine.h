@@ -2,6 +2,7 @@
 
 #include "adaptive_sleeper.h"
 #include "common.h"
+#include "device/ipc_mappings.h"
 #include "device/staging.h"
 #include "transport/endpoint.h"
 #include "transport_type.h"
@@ -468,6 +469,7 @@ class Endpoint {
   std::vector<std::vector<gpuStream_t>> ipc_streams_;
   std::mutex ipc_streams_mu_;
   GpuIpcExportContext ipc_export_context_;
+  uccl::device::IpcMappingCache ipc_mappings_;
   std::vector<gpuStream_t>& get_ipc_streams(int dev);
   /* For net read/write and IPC tasks. */
   jring_t* send_unified_task_ring_ = nullptr;

@@ -43,13 +43,14 @@ int gpuEventDestroy(Event* event) {
   return 0;
 }
 int gpuSetDevice(int device) { current_device = device; return 0; }
-int gpuIpcCloseMemHandle(void* pointer) {
-  auto* mapping = static_cast<Mapping*>(pointer);
-  require(!mapping->closed && mapping->device == current_device,
-          "closed an IPC mapping twice or on the wrong device");
-  mapping->closed = true;
-  return 0;
-}
+struct Mappings {
+  void close(void* pointer) {
+    auto* mapping = static_cast<Mapping*>(pointer);
+    require(!mapping->closed && mapping->device == current_device,
+            "closed an IPC mapping twice or on the wrong device");
+    mapping->closed = true;
+  }
+};
 #define GPU_RT_CHECK(result) require((result) == 0, "device call failed")
 struct TransferStatus { std::atomic<bool> done{false}; };
 struct Sleeper { void update_timer() {} void maybe_sleep() {} };
@@ -62,6 +63,7 @@ class Endpoint {
   std::atomic<bool> stop_{false};
   Sleeper ipc_proxy_adaptive_sleeper_;
   jring_t* ipc_inflight_ring_;
+  Mappings ipc_mappings_;
   Endpoint() {
     auto bytes = jring_get_buf_ring_size(sizeof(IpcInflightOp*), 16);
     ipc_inflight_ring_ = static_cast<jring_t*>(aligned_alloc(64, bytes));

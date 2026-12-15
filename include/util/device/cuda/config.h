@@ -5,6 +5,7 @@
 namespace uccl::device {
 struct Backend : BackendDefaults {
   static constexpr bool scan_nvidia_proc = true;
+  static constexpr size_t ipc_mapping_cache_size = 256;
   static constexpr char const* name = "cuda";
   static constexpr char const* runtime_prefix = "cuda";
   static constexpr char const* runtime_library = "libcudart.so";

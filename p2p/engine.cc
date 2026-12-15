@@ -38,7 +38,9 @@ namespace {
 
 // Keys borrow immutable handles from this call's IpcTransferInfo vector.
 struct IpcMappings {
-  explicit IpcMappings(size_t num_iovs) : num_iovs(num_iovs) {
+  IpcMappings(size_t num_iovs, uccl::device::IpcMappingCache& cache,
+              uint64_t conn_id)
+      : num_iovs(num_iovs), cache(cache), conn_id(conn_id) {
     raw_ptrs.reserve(num_iovs);
   }
 
@@ -59,14 +61,13 @@ struct IpcMappings {
 
   void* open(size_t iov, gpuIpcMemHandle_t const& handle) {
     auto& raw_ptr = raw_ptrs[iov_slots.empty() ? 0 : iov_slots[iov]];
-    if (raw_ptr == nullptr) {
-      GPU_RT_CHECK(
-          gpuIpcOpenMemHandle(&raw_ptr, handle, gpuIpcMemLazyEnablePeerAccess));
-    }
+    if (raw_ptr == nullptr) raw_ptr = cache.open(handle, conn_id);
     return raw_ptr;
   }
 
   size_t num_iovs;
+  uccl::device::IpcMappingCache& cache;
+  uint64_t conn_id;
   std::string_view first_handle;
   std::vector<void*> raw_ptrs;
   std::vector<size_t> iov_slots;
@@ -1744,8 +1745,7 @@ bool Endpoint::write_ipc(uint64_t conn_id, void const* data, size_t size,
       local_gpu_idx_, ipc_owner_device(local_gpu_idx_, conn, info.gpu_idx));
   void* raw_dst_ptr = nullptr;
   GPU_RT_CHECK(gpuSetDevice(ipc_dev));
-  GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_dst_ptr, info.handle,
-                                   gpuIpcMemLazyEnablePeerAccess));
+  raw_dst_ptr = ipc_mappings_.open(info.handle, conn_id);
 
   // Calculate destination pointer with offset
   void* dst_ptr = reinterpret_cast<void*>(
@@ -1776,7 +1776,7 @@ bool Endpoint::write_ipc(uint64_t conn_id, void const* data, size_t size,
   }
 
   // Close the IPC memory handle
-  GPU_RT_CHECK(gpuIpcCloseMemHandle(raw_dst_ptr));
+  ipc_mappings_.close(raw_dst_ptr);
 
   return true;
 }
@@ -1805,8 +1805,7 @@ bool Endpoint::read_ipc(uint64_t conn_id, void* data, size_t size,
       local_gpu_idx_, ipc_owner_device(local_gpu_idx_, conn, info.gpu_idx));
   void* raw_src_ptr = nullptr;
   GPU_RT_CHECK(gpuSetDevice(ipc_dev));
-  GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_src_ptr, info.handle,
-                                   gpuIpcMemLazyEnablePeerAccess));
+  raw_src_ptr = ipc_mappings_.open(info.handle, conn_id);
 
   // Calculate source pointer with offset
   void* src_ptr = reinterpret_cast<void*>(
@@ -1837,7 +1836,7 @@ bool Endpoint::read_ipc(uint64_t conn_id, void* data, size_t size,
   }
 
   // Close the IPC memory handle
-  GPU_RT_CHECK(gpuIpcCloseMemHandle(raw_src_ptr));
+  ipc_mappings_.close(raw_src_ptr);
 
   return true;
 }
@@ -1871,7 +1870,7 @@ bool Endpoint::writev_ipc(uint64_t conn_id, std::vector<void const*> data_v,
   std::vector<gpuStream_t>& streams = get_ipc_streams(ipc_dev_w);
 
   // Finish host allocations before submitting any copies.
-  IpcMappings mappings(num_iovs);
+  IpcMappings mappings(num_iovs, ipc_mappings_, conn_id);
   for (size_t iov = 0; iov < num_iovs; ++iov) {
     mappings.prepare(iov, info_v[iov].handle);
   }
@@ -1909,7 +1908,7 @@ bool Endpoint::writev_ipc(uint64_t conn_id, std::vector<void const*> data_v,
     GPU_RT_CHECK(gpuStreamSynchronize(streams[i]));
   }
   for (void* raw_ptr : mappings.raw_ptrs) {
-    GPU_RT_CHECK(gpuIpcCloseMemHandle(raw_ptr));
+    ipc_mappings_.close(raw_ptr);
   }
 
   return true;
@@ -1943,7 +1942,7 @@ bool Endpoint::readv_ipc(uint64_t conn_id, std::vector<void*> data_v,
   std::vector<gpuStream_t>& streams = get_ipc_streams(ipc_dev_r);
 
   // Finish host allocations before submitting any copies.
-  IpcMappings mappings(num_iovs);
+  IpcMappings mappings(num_iovs, ipc_mappings_, conn_id);
   for (size_t iov = 0; iov < num_iovs; ++iov) {
     mappings.prepare(iov, info_v[iov].handle);
   }
@@ -1981,7 +1980,7 @@ bool Endpoint::readv_ipc(uint64_t conn_id, std::vector<void*> data_v,
     GPU_RT_CHECK(gpuStreamSynchronize(streams[i]));
   }
   for (void* raw_ptr : mappings.raw_ptrs) {
-    GPU_RT_CHECK(gpuIpcCloseMemHandle(raw_ptr));
+    ipc_mappings_.close(raw_ptr);
   }
 
   return true;
@@ -2030,8 +2029,7 @@ bool Endpoint::write_ipc_async(uint64_t conn_id, void const* data, size_t size,
     // Same-process: use virtual address directly, no IPC handle needed.
     dst_ptr = reinterpret_cast<void*>(info.direct_addr);
   } else {
-    GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_dst_ptr, info.handle,
-                                     gpuIpcMemLazyEnablePeerAccess));
+    raw_dst_ptr = ipc_mappings_.open(info.handle, conn_id);
     dst_ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(raw_dst_ptr) +
                                       info.offset);
   }
@@ -2105,8 +2103,7 @@ bool Endpoint::read_ipc_async(uint64_t conn_id, void* data, size_t size,
   if (info.direct_addr != 0) {
     src_ptr = reinterpret_cast<void*>(info.direct_addr);
   } else {
-    GPU_RT_CHECK(gpuIpcOpenMemHandle(&raw_src_ptr, info.handle,
-                                     gpuIpcMemLazyEnablePeerAccess));
+    raw_src_ptr = ipc_mappings_.open(info.handle, conn_id);
     src_ptr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(raw_src_ptr) +
                                       info.offset);
   }
@@ -2187,7 +2184,7 @@ bool Endpoint::writev_ipc_async(uint64_t conn_id,
   }
 
   // Finish host allocations before submitting any copies.
-  IpcMappings mappings(num_iovs);
+  IpcMappings mappings(num_iovs, ipc_mappings_, conn_id);
   for (size_t iov = 0; iov < num_iovs; ++iov) {
     if (info_v[iov].direct_addr == 0) {
       mappings.prepare(iov, info_v[iov].handle);
@@ -2299,7 +2296,7 @@ bool Endpoint::readv_ipc_async(uint64_t conn_id, std::vector<void*> data_v,
   }
 
   // Finish host allocations before submitting any copies.
-  IpcMappings mappings(num_iovs);
+  IpcMappings mappings(num_iovs, ipc_mappings_, conn_id);
   for (size_t iov = 0; iov < num_iovs; ++iov) {
     if (info_v[iov].direct_addr == 0) {
       mappings.prepare(iov, info_v[iov].handle);
@@ -2515,6 +2512,8 @@ bool Endpoint::remove_remote_endpoint(uint64_t conn_id) {
       conn_id_to_conn_.erase(loopback_it);
     }
   }
+  lock.unlock();
+  ipc_mappings_.drop(conn_id);
 
   return true;
 }
@@ -3181,7 +3180,7 @@ void Endpoint::ipc_poller_thread_func() {
             GPU_RT_CHECK(gpuSetDevice(op->gpu_idx));
             cur_device = op->gpu_idx;
           }
-          GPU_RT_CHECK(gpuIpcCloseMemHandle(op->raw_ptr));
+          ipc_mappings_.close(op->raw_ptr);
         } else {
           // Vectorized op: close all handles.
           for (size_t i = 0; i < op->raw_ptrs_v.size(); ++i) {
@@ -3190,7 +3189,7 @@ void Endpoint::ipc_poller_thread_func() {
               GPU_RT_CHECK(gpuSetDevice(op->gpu_idxs_v[i]));
               cur_device = op->gpu_idxs_v[i];
             }
-            GPU_RT_CHECK(gpuIpcCloseMemHandle(op->raw_ptrs_v[i]));
+            ipc_mappings_.close(op->raw_ptrs_v[i]);
           }
         }
         op->status->done.store(true, std::memory_order_release);

@@ -12,6 +12,7 @@ RUNTIME = r"""
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 enum Error { success = 0, invalid = 1, unknown = 2 };
 struct Handle { char reserved[64]{}; };
 struct Attributes {
@@ -77,14 +78,121 @@ inline Error cnrt_peer_accessibility(unsigned* can, int device, int peer) {
   ++peer_queries; *can = peer_pair(device, peer); return success;
 }
 inline Error get_last_error() { ++last_error_calls; return success; }
+// Imports: each open maps at a new address; closing needs the same device.
+struct Mapped { void* ptr; int device; char allocation; };
+inline std::vector<Mapped> mapped;
+inline int device = 0, opens = 0, blocked_by = -1;
+inline Error device_error = success;
+inline Error get_device(int* out) {
+  if (device_error == success) *out = device;
+  return device_error;
+}
+inline Error set_device(int value) { device = value; return success; }
+inline Error open_handle(void** ptr, Handle handle, unsigned) {
+  for (auto& m : mapped)
+    if (m.allocation == blocked_by) return unknown;
+  *ptr = reinterpret_cast<void*>(uintptr_t(++opens) << 12);
+  mapped.push_back({*ptr, device, handle.reserved[0]});
+  return success;
+}
+inline Error close_handle(void* ptr) {
+  for (auto it = mapped.begin(); it != mapped.end(); ++it) {
+    if (it->ptr != ptr) continue;
+    if (it->device != device) return invalid;
+    mapped.erase(it);
+    return success;
+  }
+  return invalid;
+}
+inline char const* error_string(Error) { return "fake error"; }
 """
 
 CHECKS = r"""
 #include <cassert>
 #include "util/gpu_rt.h"
 #include "device/ipc.h"
+#include "device/ipc_mappings.h"
 #include "util/nccl_types.h"
+bool is_mapped(char allocation) {
+  for (auto& m : mapped)
+    if (m.allocation == allocation) return true;
+  return false;
+}
+void check_mapping_cache() {
+  using uccl::device::IpcMappingCache;
+  auto handle = [](char allocation) {
+    gpuIpcMemHandle_t h{};
+    h.reserved[0] = allocation;
+    return h;
+  };
+  {
+    IpcMappingCache cache(2);
+    auto use = [&](char allocation, uint64_t conn) {
+      void* ptr = cache.open(handle(allocation), conn);
+      cache.close(ptr);
+      return ptr;
+    };
+    void* first = use(1, 7);
+    assert(use(1, 7) == first && opens == 1);
+    // The least recently used mapping goes first, on the device it was made on.
+    device = 3;
+    use(2, 8);
+    use(1, 7);  // another device needs its own mapping and evicts the older one
+    assert(opens == 3 && mapped.size() == 2 && device == 3);
+    use(2, 8);
+    use(3, 8);
+    assert(opens == 4 && is_mapped(2) && is_mapped(3) && !is_mapped(1));
+    // Busy mappings stay, and the limit holds again once they are closed.
+    void* busy[4];
+    for (int i = 0; i < 4; ++i) busy[i] = cache.open(handle(10 + i), 8);
+    assert(mapped.size() == 4);
+    for (void* ptr : busy) cache.close(ptr);
+    assert(mapped.size() == 2);
+    // Dropping a connection unmaps its idle entries now, busy ones on close.
+    use(20, 7);
+    void* inflight = cache.open(handle(21), 8);
+    cache.drop(8);
+    assert(is_mapped(20) && is_mapped(21) && mapped.size() == 2);
+    cache.close(inflight);
+    assert(is_mapped(20) && mapped.size() == 1);
+    // Another connection that picks up a dropped busy mapping keeps it.
+    inflight = cache.open(handle(20), 8);
+    cache.drop(8);
+    use(20, 7);
+    cache.close(inflight);
+    assert(is_mapped(20) && mapped.size() == 1);
+    // An idle mapping that blocks a new one is unmapped and the open retried.
+    blocked_by = 20;
+    use(22, 7);
+    blocked_by = -1;
+    assert(is_mapped(22) && mapped.size() == 1);
+  }
+  assert(mapped.empty());
+  {
+    // The runtime can be gone when a static endpoint is destroyed.
+    IpcMappingCache cache(2);
+    cache.close(cache.open(handle(1), 7));
+    device_error = unknown;
+  }
+  device_error = success;
+  mapped.clear();
+  {
+    IpcMappingCache cache;
+    cache.close(cache.open(handle(1), 7));
+#if defined(USE_CUDA)
+    assert(mapped.size() == 1);
+#else
+    assert(mapped.empty());
+#endif
+  }
+  assert(mapped.empty());
+  setenv("UCCL_P2P_IPC_CACHE_SIZE", "0", 1);
+  IpcMappingCache off;
+  off.close(off.open(handle(1), 7));
+  assert(mapped.empty());
+}
 int main() {
+  check_mapping_cache();
   using NcclSend = ncclResult_t (*)(void const*, size_t, ncclDataType_t, int, ncclComm_t, gpuStream_t);
   static_assert(std::is_same_v<decltype(&ncclSend), NcclSend>);
   GpuIpcExportContext context;
@@ -243,6 +351,12 @@ def runtime_header(backend):
             f"{backend}MemcpyAsync": "cnrt_copy" if backend == "cnrt" else "copy",
             f"{backend}MemcpyPeerAsync": "peer_copy",
             f"{backend}GetLastError": "get_last_error",
+            f"{backend}GetDevice": "get_device",
+            f"{backend}SetDevice": "set_device",
+            f"{backend}{'MapMemHandle' if backend == 'cnrt' else 'IpcOpenMemHandle'}": "open_handle",
+            f"{backend}{'UnMapMemHandle' if backend == 'cnrt' else 'IpcCloseMemHandle'}": "close_handle",
+            f"{backend}IpcMemLazyEnablePeerAccess": "0",
+            f"{backend}{'GetErrorStr' if backend == 'cnrt' else 'GetErrorString'}": "error_string",
         }
     )
     return '#include "runtime.h"\n' + "\n".join(

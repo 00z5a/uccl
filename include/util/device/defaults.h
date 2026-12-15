@@ -11,6 +11,9 @@ struct BackendDefaults {
   static constexpr bool ipc_owner_context = false;
   static constexpr bool ipc_async_owner_context = false;
   static constexpr bool cache_ipc_exports = false;
+  // Idle imported IPC mappings to keep. Only safe above 0 if the runtime gives
+  // every new allocation a new handle, also at an address used before.
+  static constexpr size_t ipc_mapping_cache_size = 0;
   static constexpr bool ipc_export_owner = false;
   static constexpr bool staged_network = false;
   static constexpr size_t dmabuf_granularity = 2ULL << 20;

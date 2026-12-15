@@ -368,13 +368,13 @@ bool SendConnection::post_write_or_read_batch(SendType send_type,
     RKeyArray remote_rkeys;
     remote_rkeys.copy_from(static_cast<char const*>(op.slot_item->padding));
 
-    PreparedBatchOp prepared{};
+    // Filled in place: copying a just-written struct stalls store forwarding.
+    PreparedBatchOp& prepared = prepared_ops.emplace_back();
     prepared.op_index = i;
     prepared.channel_id = channel_id;
     prepared.channel = ch_ptr;
     prepared.local_key = local_mr->lkey;
     prepared.remote_key = remote_rkeys.get_key_by_channel_id(channel_id);
-    prepared_ops.push_back(prepared);
   }
 
   for (size_t i = 0; i < num_ops; ++i) wr_ids[i] = -1;
@@ -397,7 +397,10 @@ bool SendConnection::post_write_or_read_batch(SendType send_type,
     tracker_->init_packet(wr_id, op.size);
     wr_ids[prepared.op_index] = wr_id;
 
-    RDMADataChannel::RawSendRequest raw{};
+    size_t const channel_idx = prepared.channel_id - 1;
+    channel_ptrs[channel_idx] = prepared.channel;
+    RDMADataChannel::RawSendRequest& raw =
+        channel_batches[channel_idx].emplace_back();
     raw.send_type = send_type;
     raw.wr_id = wr_id;
     raw.local_addr = reinterpret_cast<uint64_t>(op.local_addr);
@@ -405,10 +408,6 @@ bool SendConnection::post_write_or_read_batch(SendType send_type,
     raw.local_key = prepared.local_key;
     raw.remote_addr = op.slot_item->addr;
     raw.remote_key = prepared.remote_key;
-
-    size_t const channel_idx = prepared.channel_id - 1;
-    channel_ptrs[channel_idx] = prepared.channel;
-    channel_batches[channel_idx].push_back(raw);
   }
 
   bool const wait_all_wr_ids = is_efa_transport();
@@ -950,6 +949,7 @@ void SendConnection::poll_ack_ring() {
 }
 
 void SendConnection::maybe_push_compressed_meta(int64_t wr_id) {
+  if (!ack_ring_) return;  // This connection never compresses.
   WriteReqMeta meta_to_push{};
   uint32_t push_slot = 0;
   bool dropped = false;

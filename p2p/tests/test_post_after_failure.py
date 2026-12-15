@@ -2,7 +2,8 @@
 
 They must hold every registration until they return, because a dereg() from
 another thread can arrive while later iovs are still to be posted, and they
-must stop posting once a completion has failed. This compiles readv, writev
+must stop posting once a completion has failed. The raw batch path must also
+keep a post in flight while it builds the next one. This compiles readv, writev
 and run_raw_one_sided_pipeline from engine.cc with CPU transport doubles.
 """
 
@@ -22,6 +23,7 @@ STUBS = r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -48,6 +50,34 @@ std::shared_ptr<MR> registry;
 bool released = false;
 size_t posted_after_release = 0;
 bool dereg_on_first_post = false;
+// With slow_completions the raw path's posts complete one at a time, oldest
+// first, and only once the caller has stopped posting or filled the window. EFA
+// signals every WR, so there one iov completes at a time.
+constexpr size_t kIovs = 24, kWindow = 8;
+bool slow_completions = false;
+bool efa = false;
+inline bool is_efa_transport() { return efa; }
+std::deque<size_t> in_flight;  // iovs of each post not yet completed
+size_t completed = 0;
+size_t posts_on_idle_link = 0;
+size_t late_refills = 0;  // posts made with more than one free slot
+void on_raw_post(size_t count) {
+  if (in_flight.empty()) ++posts_on_idle_link;
+  if (posted && posted - completed + 1 < kWindow) ++late_refills;
+  if (efa)
+    in_flight.insert(in_flight.end(), count, 1);
+  else
+    in_flight.push_back(count);
+}
+size_t posted_at_last_poll = 0;
+void complete_oldest_post(size_t all_posted) {
+  bool const posting = all_posted != posted_at_last_poll;
+  posted_at_last_poll = all_posted;
+  if (in_flight.empty()) return;
+  if (posting && all_posted - completed < kWindow && all_posted < kIovs) return;
+  completed += in_flight.front();
+  in_flight.pop_front();
+}
 void on_post(size_t count) {
   posted += count;
   if (released) posted_after_release += count;
@@ -63,8 +93,12 @@ struct SendConnection {
   bool will_compress_write(SendType, size_t, int) { return false; }
   bool post_write_or_read_batch(SendType, OneSidedBatchOp const*, size_t count,
       int64_t* ids, RawBatchWait* waits, size_t* num_waits) {
+    for (size_t i = 0; i < count; ++i) {
+      ids[i] = posted + i;
+      waits[i] = {ids[i], 1};
+    }
+    on_raw_post(count);
     on_post(count);
-    for (size_t i = 0; i < count; ++i) { ids[i] = i; waits[i] = {ids[i], 1}; }
     *num_waits = count;
     return true;
   }
@@ -86,10 +120,12 @@ inline int post_one() { on_post(1); return 0; }
 inline bool is_retryable_post_failure(int) { return false; }
 inline bool is_terminal_post_failure(int) { return false; }
 inline bool is_cxi_transport() { return false; }
-inline void uccl_drive_send(Transport*) {}
+inline void uccl_drive_send(Transport*) { complete_oldest_post(posted); }
 inline void uccl_drive_recv(Transport*) {}
 inline void uccl_flush_send(Transport*) {}
-inline bool uccl_check_wr_fast(SendConnection*, int64_t) { return true; }
+inline bool uccl_check_wr_fast(SendConnection*, int64_t id) {
+  return !slow_completions || static_cast<size_t>(id) < completed;
+}
 inline bool uccl_wr_failed(SendConnection*, int64_t) { return fail_completions; }
 inline bool uccl_check_ureq_once(Transport*, UcclRequest* r) {
   r->failed = fail_completions;
@@ -98,7 +134,7 @@ inline bool uccl_check_ureq_once(Transport*, UcclRequest* r) {
 
 struct Endpoint {
   static constexpr size_t kMaxInflightOps = 256;
-  static size_t max_one_sided_inflight_ops() { return 8; }
+  static size_t max_one_sided_inflight_ops() { return kWindow; }
   Conn conn;
   P2PMhandle handle;
   Transport* ep_;
@@ -124,7 +160,6 @@ struct Endpoint {
 
 CHECKS = r"""
 int main() {
-  constexpr size_t kIovs = 24, kWindow = 8;
   char buffer[1] = {};
   std::vector<uint64_t> mrs(kIovs, 1);
   std::vector<void*> addrs(kIovs, buffer);
@@ -135,27 +170,37 @@ int main() {
   // per-iov without one.
   for (int path = 0; path < 3; ++path) {
     for (bool write : {true, false}) {
-      for (int scenario = 0; scenario < 3; ++scenario) {
+      for (int scenario = 0; scenario < 5; ++scenario) {
         bool const fail = scenario == 1, dereg = scenario == 2;
+        slow_completions = scenario >= 3;
+        efa = scenario == 4;
+        if (slow_completions && path != 0) continue;
         SendConnection group;
         group.raw = path == 0;
         Transport transport{path == 2 ? nullptr : &group};
         Endpoint endpoint;
         endpoint.ep_ = &transport;
         endpoint.register_mr();
-        posted = posted_after_release = 0;
+        posted = posted_after_release = completed = posts_on_idle_link = 0;
+        late_refills = posted_at_last_poll = 0;
+        in_flight.clear();
         fail_completions = fail;
         dereg_on_first_post = dereg;
         bool ok = write ? endpoint.writev(1, mrs, addrs, sizes, slots, kIovs)
                         : endpoint.readv(1, mrs, addrs, sizes, slots, kIovs);
-        size_t const want = fail ? kWindow : kIovs;
+        // The raw path posts half a window at a time.
+        size_t const want = !fail ? kIovs : path == 0 ? kWindow / 2 : kWindow;
         // A deregistration mid-transfer takes effect only after return.
         bool const held = !dereg || (released && posted_after_release == 0);
-        if (ok == fail || posted != want || !held) {
+        bool const busy = (!slow_completions || posts_on_idle_link == 1) &&
+                          (!efa || late_refills == 0);
+        if (ok == fail || posted != want || !held || !busy) {
           std::cerr << "path " << path << (write ? " writev" : " readv")
                     << " scenario " << scenario << ": returned " << ok
                     << ", posted " << posted << ", want " << want
-                    << ", posted after release " << posted_after_release << '\n';
+                    << ", posted after release " << posted_after_release
+                    << ", posts on an idle link " << posts_on_idle_link
+                    << ", late refills " << late_refills << '\n';
           ++failures;
         }
       }

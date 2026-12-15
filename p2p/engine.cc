@@ -1005,7 +1005,8 @@ bool Endpoint::readv(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
   std::vector<std::shared_ptr<MR>> pins(num_iovs);
   std::vector<P2PMhandle*> mhandle_v(num_iovs);
   for (size_t i = 0; i < num_iovs; ++i) {
-    pins[i] = pin_mr(mr_id_v[i]);
+    pins[i] = i > 0 && mr_id_v[i] == mr_id_v[i - 1] ? pins[i - 1]
+                                                    : pin_mr(mr_id_v[i]);
     mhandle_v[i] = pins[i] ? pins[i]->mhandle_ : nullptr;
     if (unlikely(mhandle_v[i] == nullptr)) {
       std::cerr << "[readv] Error: Invalid mr_id " << mr_id_v[i] << std::endl;
@@ -1157,7 +1158,14 @@ bool Endpoint::run_raw_one_sided_pipeline(
     std::vector<void*> const& local_addr_v, std::vector<size_t> const& size_v,
     std::vector<FifoItem> const& slot_item_v, size_t num_iovs) {
   std::array<SendConnection::RawBatchWait, kMaxInflightOps> pending_waits{};
+  std::array<SendConnection::OneSidedBatchOp, kMaxInflightOps> ops{};
   size_t const max_inflight_ops = max_one_sided_inflight_ops();
+  // Each QP signals only the last WR of a post, so a window posted at once
+  // completes at once and leaves the NIC idle until the next one is built. Post
+  // half windows: one is on the wire while the other completes. EFA signals
+  // every WR, so there each freed slot is refilled right away.
+  size_t const half_window =
+      is_efa_transport() ? 0 : std::max<size_t>(1, max_inflight_ops / 2);
   size_t next_iov = 0;
   size_t num_inflight = 0;
   size_t num_pending = 0;
@@ -1165,10 +1173,13 @@ bool Endpoint::run_raw_one_sided_pipeline(
   bool any_failed = false;
 
   for (;;) {
-    size_t const batch_iovs =
+    size_t batch_iovs =
         std::min(max_inflight_ops - num_inflight, num_iovs - next_iov);
+    if (half_window != 0) {
+      size_t const post_iovs = std::min(half_window, num_iovs - next_iov);
+      batch_iovs = post_iovs <= batch_iovs ? post_iovs : 0;
+    }
     if (post_ok && !any_failed && batch_iovs != 0) {
-      std::array<SendConnection::OneSidedBatchOp, kMaxInflightOps> ops{};
       int64_t wr_ids[kMaxInflightOps];
       for (size_t i = 0; i < batch_iovs; ++i) {
         size_t const iov = next_iov + i;
@@ -1342,7 +1353,8 @@ bool Endpoint::writev(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
   std::vector<std::shared_ptr<MR>> pins(num_iovs);
   std::vector<P2PMhandle*> mhandle_v(num_iovs);
   for (size_t i = 0; i < num_iovs; ++i) {
-    pins[i] = pin_mr(mr_id_v[i]);
+    pins[i] = i > 0 && mr_id_v[i] == mr_id_v[i - 1] ? pins[i - 1]
+                                                    : pin_mr(mr_id_v[i]);
     mhandle_v[i] = pins[i] ? pins[i]->mhandle_ : nullptr;
     if (unlikely(mhandle_v[i] == nullptr)) {
       std::cerr << "[writev] Error: Invalid mr_id " << mr_id_v[i] << std::endl;

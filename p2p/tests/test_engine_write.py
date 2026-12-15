@@ -5,7 +5,7 @@ using the new one-sided metadata handshake.
 """
 
 from __future__ import annotations
-import sys, os, time, multiprocessing
+import sys, os, time, multiprocessing, threading
 from typing import Tuple
 
 # You must first import torch before importing uccl for AMD GPUs
@@ -87,9 +87,55 @@ def test_local():
     print("Local RDMA-WRITE test passed\n")
 
 
+def connect_pair(client, server):
+    """Return the conn_ids of client.connect() and of server.accept()."""
+    ip, port, gpu = parse_endpoint_meta(bytes(server.get_metadata()))
+    accepted = []
+    thread = threading.Thread(target=lambda: accepted.append(server.accept()))
+    thread.start()
+    ok, conn_id = client.connect(ip, gpu, remote_port=port)
+    thread.join(30)
+    assert ok and accepted and accepted[0][0], "connect/accept failed"
+    return conn_id, accepted[0][3]
+
+
+def write_on_accepted_conns():
+    """mid has one outgoing and one accepted connection; sink only accepts."""
+    sink, mid, source = (p2p.Endpoint(local_gpu_idx=0) for _ in range(3))
+    _, sink_accepted = connect_pair(mid, sink)
+    _, mid_accepted = connect_pair(source, mid)
+
+    tensor = torch.ones(1024, dtype=torch.float32, device="cuda:0")
+    torch.cuda.synchronize()
+    ptr, size = tensor.data_ptr(), tensor.numel() * 4
+    mr = {}
+    for ep in (sink, mid, source):
+        ok, mr[ep] = ep.reg(ptr, size)
+        assert ok
+    ok, meta = source.advertise(mr[source], ptr, size)
+    assert ok
+
+    # An accepted connection is receive-only. It must not borrow the QPs of
+    # mid's outgoing connection, and having none must not raise either.
+    assert not mid.write(mid_accepted, mr[mid], ptr, size, meta)
+    assert not sink.write(sink_accepted, mr[sink], ptr, size, meta)
+    print("✓ Writes on accepted connections are refused")
+
+
+def test_accepted_conn_is_receive_only():
+    proc = multiprocessing.Process(target=write_on_accepted_conns)
+    proc.start()
+    proc.join(120)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+    assert proc.exitcode == 0, f"accepted-connection check failed: {proc.exitcode}"
+
+
 if __name__ == "__main__":
     try:
         test_local()
+        test_accepted_conn_is_receive_only()
     except KeyboardInterrupt:
         print("\nInterrupted, terminating…")
         sys.exit(1)

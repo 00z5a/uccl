@@ -103,8 +103,41 @@ int main() {
 """
 
 
+# staging.cc compares post results with this constant of the real class.
+STUB = STUB.replace(
+    "struct SendConnection {};",
+    "struct SendConnection { static constexpr int kPostError = -3; };",
+)
+
+# Every post is refused, as for a connection that has no send channel.
+REJECT = """
+#define uccl_write_async(...) SendConnection::kPostError
+#define uccl_read_async(...) SendConnection::kPostError
+"""
+
+CHECK_REJECTED = r"""
+#include "engine.h"
+int main() {
+  for (bool is_write : {true, false}) {
+    Endpoint ep;
+    uccl::device::NetworkStaging stage(ep);
+    char buffer[8]{};
+    assert(!(is_write ? stage.write(0, buffer, sizeof(buffer), FifoItem{})
+                      : stage.read(0, buffer, sizeof(buffer), FifoItem{})));
+    stage.shutdown();
+  }
+}
+"""
+
+
 class CnrtStagingTests(unittest.TestCase):
     def test_shutdown_and_failed_registration_release_owned_resources(self):
+        self.build_and_run(STUB, CHECK)
+
+    def test_rejected_post_fails_the_transfer(self):
+        self.build_and_run(STUB + REJECT, CHECK_REJECTED)
+
+    def build_and_run(self, stub, check):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             for header in (
@@ -118,10 +151,10 @@ class CnrtStagingTests(unittest.TestCase):
                 path = directory / header
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(
-                    STUB if header == "engine.h" else '#include "engine.h"\n'
+                    stub if header == "engine.h" else '#include "engine.h"\n'
                 )
             source = directory / "test.cc"
-            source.write_text(CHECK)
+            source.write_text(check)
             exe = directory / "test"
             command = [
                 os.environ.get("CXX", "c++"),

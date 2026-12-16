@@ -29,6 +29,73 @@ struct XferHandle {
   uint64_t transfer_id;
 };
 
+uint64_t to_uint64(PyObject* item) {
+  if (item == nullptr) throw nb::python_error();
+  uint64_t value;
+  if (PyLong_CheckExact(item)) {
+    value = PyLong_AsUnsignedLongLong(item);
+    if (value == UINT64_MAX && PyErr_Occurred()) throw nb::python_error();
+  } else if (!nb::try_cast(nb::borrow(item), value)) {  // e.g. numpy.uint64
+    throw nb::type_error("expected a sequence of integers");
+  }
+  return value;
+}
+
+// The arguments of a vector read or write. The NIC is idle until they are
+// converted, so this skips the per-item overhead of nanobind's list caster.
+struct VectorArgs {
+  VectorArgs(nb::sequence const& mr_id_v, nb::sequence const& ptr_v,
+             nb::sequence const& size_v, nb::list const& meta_blob_v,
+             size_t num_iovs)
+      : mr_ids(integers<uint64_t>(mr_id_v, num_iovs)),
+        ptrs(integers<void*>(ptr_v, num_iovs)),
+        sizes(integers<size_t>(size_v, num_iovs)) {
+    if (nb::len(meta_blob_v) != num_iovs) throw_length_error();
+    items.reserve(num_iovs);
+    for (size_t i = 0; i < num_iovs; ++i) {
+      char* data;
+      Py_ssize_t len;
+      if (PyBytes_AsStringAndSize(PyList_GetItem(meta_blob_v.ptr(), i), &data,
+                                  &len) != 0 ||
+          len != sizeof(FifoItem)) {
+        throw std::runtime_error(
+            "meta must be exactly 64 bytes (serialized FifoItem)");
+      }
+      deserialize_fifo_item(data, &items.emplace_back());
+    }
+  }
+
+  std::vector<uint64_t> mr_ids;
+  std::vector<void*> ptrs;
+  std::vector<size_t> sizes;
+  std::vector<FifoItem> items;
+
+ private:
+  [[noreturn]] static void throw_length_error() {
+    throw std::runtime_error(
+        "All input vectors/lists must have length num_iovs");
+  }
+
+  template <typename T>
+  static std::vector<T> integers(nb::sequence const& seq, size_t num_iovs) {
+    nb::object const items =
+        nb::steal(PySequence_Fast(seq.ptr(), "expected a sequence"));
+    if (!items.is_valid()) throw nb::python_error();
+    if (nb::len(items) != num_iovs) throw_length_error();
+    auto* const get =
+        PyList_Check(items.ptr()) ? PyList_GetItem : PyTuple_GetItem;
+    std::vector<T> values(num_iovs);
+    PyObject* last = nullptr;
+    for (size_t i = 0; i < num_iovs; ++i) {
+      PyObject* const item = get(items.ptr(), i);
+      // [mr_id] * n and [size] * n repeat one object.
+      values[i] = item == last && i > 0 ? values[i - 1] : (T)to_uint64(item);
+      last = item;
+    }
+    return values;
+  }
+};
+
 bool is_host_ptr(void const* ptr) {
   return uccl::get_dev_idx(const_cast<void*>(ptr)) == -1;
 }
@@ -779,35 +846,17 @@ NB_MODULE(p2p, m) {
           nb::arg("meta"))
       .def(
           "readv",
-          [](Endpoint& self, uint64_t conn_id, std::vector<uint64_t> mr_id_v,
-             std::vector<uint64_t> ptr_v, std::vector<size_t> size_v,
-             nb::list meta_blob_v, size_t num_iovs) {
-            if (mr_id_v.size() != num_iovs || ptr_v.size() != num_iovs ||
-                size_v.size() != num_iovs || nb::len(meta_blob_v) != num_iovs) {
-              throw std::runtime_error(
-                  "All input vectors/lists must have length num_iovs");
-            }
-            std::vector<FifoItem> item_v(num_iovs);
-            std::vector<void*> data_v(num_iovs);
-            PyObject* meta_list_ptr = meta_blob_v.ptr();
-            for (size_t i = 0; i < num_iovs; ++i) {
-              char* bytes_data;
-              Py_ssize_t bytes_len;
-              if (PyBytes_AsStringAndSize(PyList_GetItem(meta_list_ptr, i),
-                                          &bytes_data, &bytes_len) != 0 ||
-                  bytes_len != sizeof(FifoItem)) {
-                throw std::runtime_error(
-                    "meta must be exactly 64 bytes (serialized FifoItem)");
-              }
-              deserialize_fifo_item(bytes_data, &item_v[i]);
-              data_v[i] = reinterpret_cast<void*>(ptr_v[i]);
-            }
+          [](Endpoint& self, uint64_t conn_id, nb::sequence mr_id_v,
+             nb::sequence ptr_v, nb::sequence size_v, nb::list meta_blob_v,
+             size_t num_iovs) {
+            VectorArgs const args(mr_id_v, ptr_v, size_v, meta_blob_v,
+                                  num_iovs);
             bool ok;
             {
               nb::gil_scoped_release release;
               InsidePythonGuard guard;
-              ok = self.readv(conn_id, mr_id_v, data_v, size_v, item_v,
-                              num_iovs);
+              ok = self.readv(conn_id, args.mr_ids, args.ptrs, args.sizes,
+                              args.items, num_iovs);
             }
             return ok;
           },
@@ -819,36 +868,18 @@ NB_MODULE(p2p, m) {
           nb::arg("size_v"), nb::arg("meta_blob_v"), nb::arg("num_iovs"))
       .def(
           "readv_async",
-          [](Endpoint& self, uint64_t conn_id, std::vector<uint64_t> mr_id_v,
-             std::vector<uint64_t> ptr_v, std::vector<size_t> size_v,
-             nb::list meta_blob_v, size_t num_iovs) {
-            if (mr_id_v.size() != num_iovs || ptr_v.size() != num_iovs ||
-                size_v.size() != num_iovs || nb::len(meta_blob_v) != num_iovs) {
-              throw std::runtime_error(
-                  "All input vectors/lists must have length num_iovs");
-            }
-            std::vector<FifoItem> item_v(num_iovs);
-            std::vector<void*> data_v(num_iovs);
-            PyObject* meta_list_ptr = meta_blob_v.ptr();
-            for (size_t i = 0; i < num_iovs; ++i) {
-              char* bytes_data;
-              Py_ssize_t bytes_len;
-              if (PyBytes_AsStringAndSize(PyList_GetItem(meta_list_ptr, i),
-                                          &bytes_data, &bytes_len) != 0 ||
-                  bytes_len != sizeof(FifoItem)) {
-                throw std::runtime_error(
-                    "meta must be exactly 64 bytes (serialized FifoItem)");
-              }
-              deserialize_fifo_item(bytes_data, &item_v[i]);
-              data_v[i] = reinterpret_cast<void*>(ptr_v[i]);
-            }
+          [](Endpoint& self, uint64_t conn_id, nb::sequence mr_id_v,
+             nb::sequence ptr_v, nb::sequence size_v, nb::list meta_blob_v,
+             size_t num_iovs) {
+            VectorArgs const args(mr_id_v, ptr_v, size_v, meta_blob_v,
+                                  num_iovs);
             uint64_t transfer_id;
             bool ok;
             {
               nb::gil_scoped_release release;
               InsidePythonGuard guard;
-              ok = self.readv_async(conn_id, mr_id_v, data_v, size_v, item_v,
-                                    num_iovs, &transfer_id);
+              ok = self.readv_async(conn_id, args.mr_ids, args.ptrs, args.sizes,
+                                    args.items, num_iovs, &transfer_id);
             }
             return nb::make_tuple(ok, transfer_id);
           },
@@ -910,35 +941,17 @@ NB_MODULE(p2p, m) {
           nb::arg("meta"))
       .def(
           "writev",
-          [](Endpoint& self, uint64_t conn_id, std::vector<uint64_t> mr_id_v,
-             std::vector<uint64_t> ptr_v, std::vector<size_t> size_v,
-             nb::list meta_blob_v, size_t num_iovs) {
-            if (mr_id_v.size() != num_iovs || ptr_v.size() != num_iovs ||
-                size_v.size() != num_iovs || nb::len(meta_blob_v) != num_iovs) {
-              throw std::runtime_error(
-                  "All input vectors/lists must have length num_iovs");
-            }
-            std::vector<FifoItem> item_v(num_iovs);
-            std::vector<void*> data_v(num_iovs);
-            PyObject* meta_list_ptr = meta_blob_v.ptr();
-            for (size_t i = 0; i < num_iovs; ++i) {
-              char* bytes_data;
-              Py_ssize_t bytes_len;
-              if (PyBytes_AsStringAndSize(PyList_GetItem(meta_list_ptr, i),
-                                          &bytes_data, &bytes_len) != 0 ||
-                  bytes_len != sizeof(FifoItem)) {
-                throw std::runtime_error(
-                    "meta must be exactly 64 bytes (serialized FifoItem)");
-              }
-              deserialize_fifo_item(bytes_data, &item_v[i]);
-              data_v[i] = reinterpret_cast<void*>(ptr_v[i]);
-            }
+          [](Endpoint& self, uint64_t conn_id, nb::sequence mr_id_v,
+             nb::sequence ptr_v, nb::sequence size_v, nb::list meta_blob_v,
+             size_t num_iovs) {
+            VectorArgs const args(mr_id_v, ptr_v, size_v, meta_blob_v,
+                                  num_iovs);
             bool ok;
             {
               nb::gil_scoped_release release;
               InsidePythonGuard guard;
-              ok = self.writev(conn_id, mr_id_v, data_v, size_v, item_v,
-                               num_iovs);
+              ok = self.writev(conn_id, args.mr_ids, args.ptrs, args.sizes,
+                               args.items, num_iovs);
             }
             return ok;
           },
@@ -950,36 +963,19 @@ NB_MODULE(p2p, m) {
           nb::arg("size_v"), nb::arg("meta_blob_v"), nb::arg("num_iovs"))
       .def(
           "writev_async",
-          [](Endpoint& self, uint64_t conn_id, std::vector<uint64_t> mr_id_v,
-             std::vector<uint64_t> ptr_v, std::vector<size_t> size_v,
-             nb::list meta_blob_v, size_t num_iovs) {
-            if (mr_id_v.size() != num_iovs || ptr_v.size() != num_iovs ||
-                size_v.size() != num_iovs || nb::len(meta_blob_v) != num_iovs) {
-              throw std::runtime_error(
-                  "All input vectors/lists must have length num_iovs");
-            }
-            std::vector<FifoItem> item_v(num_iovs);
-            std::vector<void*> data_v(num_iovs);
-            PyObject* meta_list_ptr = meta_blob_v.ptr();
-            for (size_t i = 0; i < num_iovs; ++i) {
-              char* bytes_data;
-              Py_ssize_t bytes_len;
-              if (PyBytes_AsStringAndSize(PyList_GetItem(meta_list_ptr, i),
-                                          &bytes_data, &bytes_len) != 0 ||
-                  bytes_len != sizeof(FifoItem)) {
-                throw std::runtime_error(
-                    "meta must be exactly 64 bytes (serialized FifoItem)");
-              }
-              deserialize_fifo_item(bytes_data, &item_v[i]);
-              data_v[i] = reinterpret_cast<void*>(ptr_v[i]);
-            }
+          [](Endpoint& self, uint64_t conn_id, nb::sequence mr_id_v,
+             nb::sequence ptr_v, nb::sequence size_v, nb::list meta_blob_v,
+             size_t num_iovs) {
+            VectorArgs const args(mr_id_v, ptr_v, size_v, meta_blob_v,
+                                  num_iovs);
             uint64_t transfer_id;
             bool ok;
             {
               nb::gil_scoped_release release;
               InsidePythonGuard guard;
-              ok = self.writev_async(conn_id, mr_id_v, data_v, size_v, item_v,
-                                     num_iovs, &transfer_id);
+              ok =
+                  self.writev_async(conn_id, args.mr_ids, args.ptrs, args.sizes,
+                                    args.items, num_iovs, &transfer_id);
             }
             return nb::make_tuple(ok, transfer_id);
           },

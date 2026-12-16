@@ -1002,12 +1002,12 @@ bool Endpoint::readv(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
   // Pre-resolve all mhandles once to avoid per-iov mutex + map lookup, and hold
   // every registration until return: a concurrent dereg() must not free one
   // while later iovs are still to be posted.
-  std::vector<std::shared_ptr<MR>> pins(num_iovs);
+  std::vector<std::shared_ptr<MR>> pins;  // one per run of equal ids
   std::vector<P2PMhandle*> mhandle_v(num_iovs);
   for (size_t i = 0; i < num_iovs; ++i) {
-    pins[i] = i > 0 && mr_id_v[i] == mr_id_v[i - 1] ? pins[i - 1]
-                                                    : pin_mr(mr_id_v[i]);
-    mhandle_v[i] = pins[i] ? pins[i]->mhandle_ : nullptr;
+    if (i == 0 || mr_id_v[i] != mr_id_v[i - 1])
+      pins.push_back(pin_mr(mr_id_v[i]));
+    mhandle_v[i] = pins.back() ? pins.back()->mhandle_ : nullptr;
     if (unlikely(mhandle_v[i] == nullptr)) {
       std::cerr << "[readv] Error: Invalid mr_id " << mr_id_v[i] << std::endl;
       return false;
@@ -1349,12 +1349,12 @@ bool Endpoint::writev(uint64_t conn_id, std::vector<uint64_t> const& mr_id_v,
   // Pre-resolve all mhandles once to avoid per-iov mutex + map lookup, and hold
   // every registration until return: a concurrent dereg() must not free one
   // while later iovs are still to be posted.
-  std::vector<std::shared_ptr<MR>> pins(num_iovs);
+  std::vector<std::shared_ptr<MR>> pins;  // one per run of equal ids
   std::vector<P2PMhandle*> mhandle_v(num_iovs);
   for (size_t i = 0; i < num_iovs; ++i) {
-    pins[i] = i > 0 && mr_id_v[i] == mr_id_v[i - 1] ? pins[i - 1]
-                                                    : pin_mr(mr_id_v[i]);
-    mhandle_v[i] = pins[i] ? pins[i]->mhandle_ : nullptr;
+    if (i == 0 || mr_id_v[i] != mr_id_v[i - 1])
+      pins.push_back(pin_mr(mr_id_v[i]));
+    mhandle_v[i] = pins.back() ? pins.back()->mhandle_ : nullptr;
     if (unlikely(mhandle_v[i] == nullptr)) {
       std::cerr << "[writev] Error: Invalid mr_id " << mr_id_v[i] << std::endl;
       return false;

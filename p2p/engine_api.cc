@@ -31,14 +31,14 @@ struct XferHandle {
 
 uint64_t to_uint64(PyObject* item) {
   if (item == nullptr) throw nb::python_error();
-  uint64_t value;
   if (PyLong_CheckExact(item)) {
-    value = PyLong_AsUnsignedLongLong(item);
-    if (value == UINT64_MAX && PyErr_Occurred()) throw nb::python_error();
-  } else if (!nb::try_cast(nb::borrow(item), value)) {  // e.g. numpy.uint64
-    throw nb::type_error("expected a sequence of integers");
+    size_t const value = PyLong_AsSize_t(item);
+    if (value != SIZE_MAX || !PyErr_Occurred()) return value;
+    PyErr_Clear();
+  } else if (uint64_t value; nb::try_cast(nb::borrow(item), value)) {
+    return value;  // e.g. numpy.uint64
   }
-  return value;
+  throw nb::type_error("expected a sequence of unsigned integers");
 }
 
 // The arguments of a vector read or write. The NIC is idle until they are

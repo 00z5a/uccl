@@ -828,15 +828,12 @@ void SendConnection::poll_data_channels() {
         // CQE, so each outstanding message completes (as failed) and no DMA
         // is left in flight when the caller sees the failure.
         bool const cqe_failed = cq_data.status != IBV_WC_SUCCESS;
+        // The flushed last WR of a raw batch reports the batch's failure.
+        if (!cc_.enabled() && (cq_data.wr_id & kBatchMemberWrIdMask)) continue;
         // A signaled CQE produced by batched flush represents completion
         // of itself + all preceding unsignaled WRs on this QP. Expand
         // the wr_id list accordingly.
         acks.clear();
-        if (!cc_.enabled() && (cq_data.wr_id & kBatchMemberWrIdMask)) {
-          // Its batch completes with the last WR, which the QP now flushes.
-          tracker_->mark_failed(wr_id_msg_seq(cq_data.wr_id));
-          continue;
-        }
         if (cqe_failed) {
           channel->expand_failed_completion(cq_data.wr_id, acks);
           acks.push_back(cq_data.wr_id);

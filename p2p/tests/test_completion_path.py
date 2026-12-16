@@ -319,7 +319,8 @@ void expect(SendConnection& conn, uint32_t id, std::string const& want,
         what + ": message is " + conn.state(id) + ", want " + want);
 }
 
-// Posts {first, second} as one batch, the second WR signaled.
+// Posts {first, second} as one batch, the second WR signaled. A raw batch is
+// one message, so both of its WRs belong to `second`.
 int post(int path, RDMADataChannel* ch, uint32_t first, uint32_t second) {
   if (path < 2) {
     auto a = std::make_shared<RDMASendRequest>();
@@ -330,7 +331,7 @@ int post(int path, RDMADataChannel* ch, uint32_t first, uint32_t second) {
                      : ch->__flush_batch_legacy({a, b});
   }
   RawSendRequest a{}, b{};
-  a.wr_id = first;
+  a.wr_id = second | kBatchMemberWrIdMask;
   b.wr_id = second;
   a.send_type = b.send_type = SendType::Write;
   return path == 2 ? ch->__post_raw_batch_ex({a, b})
@@ -358,7 +359,7 @@ void poll_during_post() {
       std::string const what = std::string(names[path]) +
                                (status ? " with an error CQE" : "");
       // The unsignaled WR has no CQE of its own and completed fine.
-      expect(conn, first, "done", what + ", unsignaled WR");
+      if (path < 2) expect(conn, first, "done", what + ", unsignaled WR");
       expect(conn, second, status ? "failed" : "done", what + ", signaled WR");
       check(ch->pending_groups_.empty(), what + ": stale signal group");
     }
@@ -392,6 +393,21 @@ void a_failed_batch_leaves_the_chunk_on_a_healthy_qp_pending() {
   good->complete(split, IBV_WC_SUCCESS);
   conn.poll_data_channels();
   expect(conn, split, "failed", "after the healthy QP's chunk");
+}
+
+void a_raw_batch_fails_with_its_last_wr() {
+  for (int path : {2, 3}) {
+    SendConnection conn;
+    RDMADataChannel* ch = conn.channel(1);
+    uint32_t id = conn.message(1);
+    check(post(path, ch, 0, id) == 0, "post");
+    ch->complete(id | kBatchMemberWrIdMask, IBV_WC_RETRY_EXC_ERR);
+    conn.poll_data_channels();
+    expect(conn, id, "pending", "with the last WR still on the QP");
+    ch->complete(id, IBV_WC_WR_FLUSH_ERR);
+    conn.poll_data_channels();
+    expect(conn, id, "failed", "after the QP flushed the last WR");
+  }
 }
 
 // With congestion control the wr_id carries a TSC id above the message seq.
@@ -491,6 +507,7 @@ int main() {
   a_compressed_write(true, 1, "early CQEs, one failed");
   a_flushed_recv_wr_retires_no_message();
   a_failed_batch_leaves_the_chunk_on_a_healthy_qp_pending();
+  a_raw_batch_fails_with_its_last_wr();
   the_tsc_counter_crosses_31_bits();
   return failures ? 1 : 0;
 }

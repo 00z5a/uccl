@@ -1180,7 +1180,6 @@ bool Endpoint::run_raw_one_sided_pipeline(
       batch_iovs = post_iovs <= batch_iovs ? post_iovs : 0;
     }
     if (post_ok && !any_failed && batch_iovs != 0) {
-      int64_t wr_ids[kMaxInflightOps];
       for (size_t i = 0; i < batch_iovs; ++i) {
         size_t const iov = next_iov + i;
         ops[i].local_addr = local_addr_v[iov];
@@ -1192,7 +1191,7 @@ bool Endpoint::run_raw_one_sided_pipeline(
       // Each wait covers at least one IOV, so the tail can hold this window.
       size_t num_waits = 0;
       post_ok = send_group->post_write_or_read_batch(
-                    send_type, ops.data(), batch_iovs, wr_ids,
+                    send_type, ops.data(), batch_iovs,
                     pending_waits.data() + num_pending, &num_waits) &&
                 num_waits != 0;
       if (post_ok) {
@@ -2919,7 +2918,6 @@ struct Endpoint::CooperativeProxyBackend {
     constexpr size_t kMaxPostIovs = uccl::ProxySchedulerOptions{}.quantum;
     std::array<SendConnection::OneSidedBatchOp, kMaxPostIovs> ops{};
     std::array<SendConnection::RawBatchWait, kMaxPostIovs> waits{};
-    std::array<int64_t, kMaxPostIovs> wr_ids{};
     UCCL_CHECK(count <= ops.size());
     for (size_t i = 0; i < count; ++i) {
       size_t iov = offset + i;
@@ -2932,9 +2930,8 @@ struct Endpoint::CooperativeProxyBackend {
     size_t num_waits = 0;
     // Keep the transport's existing failure behavior, including its fatal
     // handling of provider failures after raw tracker IDs are allocated.
-    if (!state->group->post_write_or_read_batch(state->send_type, ops.data(),
-                                                count, wr_ids.data(),
-                                                waits.data(), &num_waits))
+    if (!state->group->post_write_or_read_batch(
+            state->send_type, ops.data(), count, waits.data(), &num_waits))
       return {uccl::ProxyPostStatus::Failed, 0, {}};
 
     UCCL_CHECK(num_waits > 0 && num_waits <= count);

@@ -207,11 +207,7 @@ void AtomicBitmapPacketTrackerMultiAck::acknowledge(uint32_t seq_num,
 
   size_t pos = seq_num % WINDOW_SIZE;
   // Publish the failure before the ack that may complete the seq_num.
-  if (failed) {
-    std::lock_guard<std::mutex> lock(failed_mu_);
-    failed_ids_.insert(seq_num);
-    any_failed_.store(true, std::memory_order_release);
-  }
+  if (failed) mark_failed(seq_num);
 
   uint32_t cur =
       current_ack_count_[pos].fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -223,6 +219,12 @@ void AtomicBitmapPacketTrackerMultiAck::acknowledge(uint32_t seq_num,
     ack_bitmap_[pos].store(true, std::memory_order_release);
     slide_window();
   }
+}
+
+void AtomicBitmapPacketTrackerMultiAck::mark_failed(uint32_t seq_num) {
+  std::lock_guard<std::mutex> lock(failed_mu_);
+  failed_ids_.insert(seq_num);
+  any_failed_.store(true, std::memory_order_release);
 }
 
 bool AtomicBitmapPacketTrackerMultiAck::update_expected_ack_count(

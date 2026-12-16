@@ -124,9 +124,8 @@ class SendConnection : public RDMAConnection {
                                    size_t max_iov_bytes = 0);
 
   bool post_write_or_read_batch(SendType send_type, OneSidedBatchOp const* ops,
-                                size_t num_ops, int64_t* wr_ids,
-                                RawBatchWait* waits = nullptr,
-                                size_t* num_waits = nullptr);
+                                size_t num_ops, RawBatchWait* waits,
+                                size_t* num_waits);
 
   // ── Compression setup ──────────────────────────────────────────────────────
   void set_remote_decompress_buf(RemoteMemInfo const& m);

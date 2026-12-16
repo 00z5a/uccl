@@ -92,11 +92,8 @@ struct SendConnection {
   bool can_use_raw_one_sided_batch(SendType, size_t) { return raw; }
   bool will_compress_write(SendType, size_t, int) { return false; }
   bool post_write_or_read_batch(SendType, OneSidedBatchOp const*, size_t count,
-      int64_t* ids, RawBatchWait* waits, size_t* num_waits) {
-    for (size_t i = 0; i < count; ++i) {
-      ids[i] = posted + i;
-      waits[i] = {ids[i], 1};
-    }
+      RawBatchWait* waits, size_t* num_waits) {
+    for (size_t i = 0; i < count; ++i) waits[i] = {int64_t(posted + i), 1};
     on_raw_post(count);
     on_post(count);
     *num_waits = count;

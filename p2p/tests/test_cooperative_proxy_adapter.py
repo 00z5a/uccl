@@ -96,18 +96,16 @@ struct SendConnection {
   std::vector<size_t> posted_counts;
   bool can_use_raw_one_sided_batch(SendType, size_t) { return allowed; }
   bool post_write_or_read_batch(SendType, OneSidedBatchOp const* ops,
-      size_t count, int64_t* ids, RawBatchWait* waits, size_t* num_waits) {
+      size_t count, RawBatchWait* waits, size_t* num_waits) {
     if (reject) return false;
     transport->events.push_back("post" + std::to_string(label));
     posted_counts.push_back(count);
     transport->first_post.emplace(label, transport->tick);
     for (size_t i = 0; i < count; ++i) {
       assert(ops[i].local_addr && ops[i].local_mr_array && ops[i].slot_item);
-      ids[i] = next_id++;
-      due[ids[i]] = transport->tick + delay;
-      if (!grouped) waits[i] = {ids[i], 1};
+      due[next_id] = transport->tick + delay;
+      waits[grouped ? 0 : i] = {next_id++, grouped ? count : 1};
     }
-    if (grouped) waits[0] = {ids[count - 1], count};
     *num_waits = grouped ? 1 : count;
     return true;
   }

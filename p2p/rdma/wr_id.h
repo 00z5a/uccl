@@ -6,6 +6,10 @@
 // id sits above it, so it has 31 bits.
 inline constexpr uint64_t kRecvWrIdMask = 1ull << 63;
 inline constexpr uint32_t kTscIdMask = 0x7fffffffu;
+// A raw batch is one message per QP. Its last WR carries the plain seq and
+// completes the message; this bit marks the others, which report only an error.
+// Raw batches need congestion control off, so the bit is never a TSC id's.
+inline constexpr uint64_t kBatchMemberWrIdMask = 1ull << 62;
 
 inline uint64_t pack_send_wr_id(uint32_t tsc_id, uint32_t msg_seq) {
   return (static_cast<uint64_t>(tsc_id & kTscIdMask) << 32) | msg_seq;

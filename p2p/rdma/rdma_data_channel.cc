@@ -475,8 +475,6 @@ int RDMADataChannel::__post_raw_batch_ex(
   std::vector<struct ibv_sge> sges(batch.size());
   size_t const last = batch.size() - 1;
   bool const signal_all = is_efa_transport();
-  std::vector<uint64_t> unsignaled;
-  if (!signal_all) unsignaled.reserve(last);
   auto* qpx = ibv_qp_to_qp_ex(qp_);
   ibv_wr_start(qpx);
   for (size_t i = 0; i < batch.size(); ++i) {
@@ -500,21 +498,13 @@ int RDMADataChannel::__post_raw_batch_ex(
     sges[i].lkey = req.local_key;
     ibv_wr_set_sge_list(qpx, 1, &sges[i]);
     impl_->set_dst_address(qpx, ah_, remote_meta_->qpn);
-    if (!signal_all && i != last) unsignaled.push_back(req.wr_id);
   }
-  // Held from the post until the group is queued: another thread may poll the
-  // CQEs of these WRs as soon as they are posted, and must find the group.
-  std::unique_lock<std::mutex> pending_lock(pending_mu_, std::defer_lock);
-  if (!unsignaled.empty()) pending_lock.lock();
   int ret = ibv_wr_complete(qpx);
   if (ret) {
     UCCL_LOG(ERROR) << "ibv_wr_complete failed in __post_raw_batch_ex: " << ret
                     << " " << strerror(ret) << ", batch_size=" << batch.size()
                     << ", local_qpn=" << qp_->qp_num;
     return ret;
-  }
-  if (!unsignaled.empty()) {
-    pending_groups_.push_back({batch[last].wr_id, std::move(unsignaled)});
   }
   return 0;
 }
@@ -525,8 +515,6 @@ int RDMADataChannel::__post_raw_batch_legacy(
   size_t const last = batch.size() - 1;
   std::vector<struct ibv_send_wr> wrs(batch.size());
   std::vector<struct ibv_sge> sges(batch.size());
-  std::vector<uint64_t> unsignaled;
-  unsignaled.reserve(last);
   for (size_t i = 0; i < batch.size(); ++i) {
     auto const& req = batch[i];
     auto& wr = wrs[i];
@@ -556,12 +544,7 @@ int RDMADataChannel::__post_raw_batch_legacy(
       return -1;
     }
     wr.next = (i + 1 < batch.size()) ? &wrs[i + 1] : nullptr;
-    if (i != last) unsignaled.push_back(req.wr_id);
   }
-  // Held from the post until the group is queued: another thread may poll the
-  // CQEs of these WRs as soon as they are posted, and must find the group.
-  std::unique_lock<std::mutex> pending_lock(pending_mu_, std::defer_lock);
-  if (!unsignaled.empty()) pending_lock.lock();
   struct ibv_send_wr* bad_wr = nullptr;
   int ret = ibv_post_send(qp_, wrs.data(), &bad_wr);
   if (ret) {
@@ -570,9 +553,6 @@ int RDMADataChannel::__post_raw_batch_legacy(
                     << ", batch_size=" << batch.size()
                     << ", local_qpn=" << qp_->qp_num;
     return ret;
-  }
-  if (!unsignaled.empty()) {
-    pending_groups_.push_back({batch[last].wr_id, std::move(unsignaled)});
   }
   return 0;
 }

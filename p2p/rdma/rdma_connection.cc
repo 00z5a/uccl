@@ -298,20 +298,20 @@ bool SendConnection::can_use_raw_one_sided_batch(SendType send_type,
 
 bool SendConnection::post_write_or_read_batch(SendType send_type,
                                               OneSidedBatchOp const* ops,
-                                              size_t num_ops, int64_t* wr_ids,
+                                              size_t num_ops,
                                               RawBatchWait* waits,
                                               size_t* num_waits) {
-  if (num_waits != nullptr) *num_waits = 0;
   if (unlikely(send_type != SendType::Write && send_type != SendType::Read)) {
     UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - invalid "
                        "send_type";
     return false;
   }
-  if (unlikely((num_ops > 0 && ops == nullptr) || wr_ids == nullptr ||
-               (waits != nullptr && num_waits == nullptr))) {
+  if (unlikely((num_ops > 0 && ops == nullptr) || waits == nullptr ||
+               num_waits == nullptr)) {
     UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - null input";
     return false;
   }
+  *num_waits = 0;
 
   size_t const num_channels = data_channel_count();
   if (unlikely(num_channels == 0 || num_channels > kQpNumPerChannel)) {
@@ -336,106 +336,74 @@ bool SendConnection::post_write_or_read_batch(SendType send_type,
       return false;
     }
   }
-  struct PreparedBatchOp {
-    size_t op_index = 0;
-    uint32_t channel_id = 0;
-    RDMADataChannel* channel = nullptr;
-    uint32_t local_key = 0;
-    uint32_t remote_key = 0;
-  };
 
-  std::vector<PreparedBatchOp> prepared_ops;
-  prepared_ops.reserve(num_ops);
-  for (size_t i = 0; i < num_ops; ++i) {
-    auto const& op = ops[i];
+  // One round of channels; op i goes to channel i % num_batches.
+  size_t const num_batches = std::min(num_ops, num_channels);
+  struct ChannelBatch {
+    RDMADataChannel* channel = nullptr;
+    size_t bytes = 0;
+    std::vector<RDMADataChannel::RawSendRequest> wrs;
+  };
+  std::array<ChannelBatch, kQpNumPerChannel> batches;
+  for (size_t b = 0; b < num_batches; ++b) {
+    auto& batch = batches[b];
     auto [channel_id, ch_ptr] = select_next_channel_round_robin_fast();
-    if (unlikely(channel_id == 0 || ch_ptr == nullptr ||
-                 channel_id > num_channels || channel_id > kQpNumPerChannel)) {
+    if (unlikely(channel_id == 0 || ch_ptr == nullptr)) {
       UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - failed to "
                          "select channel";
       return false;
     }
+    batch.channel = ch_ptr;
+    batch.wrs.reserve((num_ops + num_batches - 1) / num_batches);
+    size_t const context_id = channel_id_to_context_id(channel_id);
+    for (size_t i = b; i < num_ops; i += num_batches) {
+      auto const& op = ops[i];
+      auto* local_mr = op.local_mr_array->get_key_by_context_id(context_id);
+      if (unlikely(local_mr == nullptr)) {
+        UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - missing "
+                           "local MR for op "
+                        << i << " channel " << channel_id;
+        return false;
+      }
+      RKeyArray remote_rkeys;
+      remote_rkeys.copy_from(static_cast<char const*>(op.slot_item->padding));
 
-    auto* local_mr = op.local_mr_array->get_key_by_channel_id(channel_id);
-    if (unlikely(local_mr == nullptr)) {
-      UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - missing "
-                         "local MR for op "
-                      << i << " channel " << channel_id;
-      return false;
+      RDMADataChannel::RawSendRequest& raw = batch.wrs.emplace_back();
+      raw.send_type = send_type;
+      raw.local_addr = reinterpret_cast<uint64_t>(op.local_addr);
+      raw.local_len = static_cast<uint32_t>(op.size);
+      raw.local_key = local_mr->lkey;
+      raw.remote_addr = op.slot_item->addr;
+      raw.remote_key = remote_rkeys.get_key_by_context_id(context_id);
+      batch.bytes += op.size;
     }
-
-    RKeyArray remote_rkeys;
-    remote_rkeys.copy_from(static_cast<char const*>(op.slot_item->padding));
-
-    // Filled in place: copying a just-written struct stalls store forwarding.
-    PreparedBatchOp& prepared = prepared_ops.emplace_back();
-    prepared.op_index = i;
-    prepared.channel_id = channel_id;
-    prepared.channel = ch_ptr;
-    prepared.local_key = local_mr->lkey;
-    prepared.remote_key = remote_rkeys.get_key_by_channel_id(channel_id);
   }
 
-  for (size_t i = 0; i < num_ops; ++i) wr_ids[i] = -1;
-  std::array<std::vector<RDMADataChannel::RawSendRequest>, kQpNumPerChannel>
-      channel_batches;
-  std::array<RDMADataChannel*, kQpNumPerChannel> channel_ptrs{};
-  size_t const reserve_per_channel =
-      (num_ops + num_channels - 1) / num_channels;
-  for (size_t i = 0; i < num_channels; ++i) {
-    channel_batches[i].reserve(reserve_per_channel);
-  }
-
-  for (auto const& prepared : prepared_ops) {
-    auto const& op = ops[prepared.op_index];
-
-    int64_t wr_id = tracker_->send_packet(op.size);
-    if (unlikely(wr_id < 0)) {
-      UCCL_LOG(ERROR) << "SendConnection::post_write_or_read_batch - failed to "
-                         "allocate tracker wr_id for op "
-                      << prepared.op_index;
-      return false;
+  auto add_wait = [&](int64_t wr_id, size_t iov_count) {
+    waits[*num_waits] = {wr_id, iov_count};
+    ++*num_waits;
+  };
+  for (size_t b = 0; b < num_batches; ++b) {
+    auto& wrs = batches[b].wrs;
+    if (is_efa_transport()) {
+      // Every WR is signaled, and they may complete out of order.
+      for (auto& raw : wrs) {
+        raw.wr_id = tracker_->send_packet(raw.local_len);
+        add_wait(raw.wr_id, 1);
+      }
+    } else {
+      uint64_t const wr_id = tracker_->send_packet(batches[b].bytes);
+      for (auto& raw : wrs) raw.wr_id = wr_id | kBatchMemberWrIdMask;
+      wrs.back().wr_id = wr_id;
+      add_wait(wr_id, wrs.size());
     }
-    wr_ids[prepared.op_index] = wr_id;
-
-    size_t const channel_idx = prepared.channel_id - 1;
-    channel_ptrs[channel_idx] = prepared.channel;
-    RDMADataChannel::RawSendRequest& raw =
-        channel_batches[channel_idx].emplace_back();
-    raw.send_type = send_type;
-    raw.wr_id = static_cast<uint64_t>(wr_id);
-    raw.local_addr = reinterpret_cast<uint64_t>(op.local_addr);
-    raw.local_len = static_cast<uint32_t>(op.size);
-    raw.local_key = prepared.local_key;
-    raw.remote_addr = op.slot_item->addr;
-    raw.remote_key = prepared.remote_key;
-  }
-
-  bool const wait_all_wr_ids = is_efa_transport();
-  for (size_t i = 0; i < num_channels; ++i) {
-    if (channel_batches[i].empty()) continue;
-    if (unlikely(channel_ptrs[i] == nullptr ||
-                 channel_ptrs[i]->post_raw_batch(channel_batches[i]) != 0)) {
+    if (unlikely(batches[b].channel->post_raw_batch(wrs) != 0)) {
       UCCL_LOG(FATAL) << "SendConnection::post_write_or_read_batch - failed to "
                          "post channel batch "
-                      << (i + 1)
+                      << (b + 1)
                       << "; raw one-sided batch post failure is "
                          "unrecoverable after tracker wr_ids are allocated";
       return false;
-    }
-    if (waits != nullptr) {
-      if (wait_all_wr_ids) {
-        for (auto const& raw : channel_batches[i]) {
-          size_t const wait_idx = (*num_waits)++;
-          waits[wait_idx].wr_id = static_cast<int64_t>(raw.wr_id);
-          waits[wait_idx].iov_count = 1;
-        }
-      } else {
-        size_t const wait_idx = (*num_waits)++;
-        waits[wait_idx].wr_id =
-            static_cast<int64_t>(channel_batches[i].back().wr_id);
-        waits[wait_idx].iov_count = channel_batches[i].size();
-      }
     }
   }
   return true;
@@ -864,6 +832,11 @@ void SendConnection::poll_data_channels() {
         // of itself + all preceding unsignaled WRs on this QP. Expand
         // the wr_id list accordingly.
         acks.clear();
+        if (!cc_.enabled() && (cq_data.wr_id & kBatchMemberWrIdMask)) {
+          // Its batch completes with the last WR, which the QP now flushes.
+          tracker_->mark_failed(wr_id_msg_seq(cq_data.wr_id));
+          continue;
+        }
         if (cqe_failed) {
           channel->expand_failed_completion(cq_data.wr_id, acks);
           acks.push_back(cq_data.wr_id);

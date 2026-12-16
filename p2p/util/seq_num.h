@@ -95,6 +95,9 @@ class AtomicBitmapPacketTrackerMultiAck {
   // completion, and marks the whole seq_num as failed.
   void acknowledge(uint32_t seq_num, bool failed = false);
 
+  // Mark an unfinished seq_num as failed without counting a sub-ACK.
+  void mark_failed(uint32_t seq_num);
+
   bool update_expected_ack_count(uint32_t seq_num, uint32_t new_expected_ack);
 
   // Query if fully acked
